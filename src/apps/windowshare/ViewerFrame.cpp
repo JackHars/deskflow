@@ -82,7 +82,13 @@ void Viewer::paintWindowFrame(QPainter &painter)
   painter.scale(video.width() / m_source.width(), video.height() / m_source.height());
   const QRectF source(QPointF(), m_source);
   QPainterPath outline;
-  outline.addRoundedRect(source, m_macFrame->radius, m_macFrame->radius);
+  // On macOS 26 a unified toolbar expands the corner curve to the
+  // stoplights' center line. The video has no alpha outside that curve.
+  // Preserve the smaller, fixed corners of older AppKit windows.
+  int radius = m_macFrame->radius;
+  if (radius >= 16 && m_macFrame->title)
+    radius = qBound(radius, m_macFrame->height() / 2, 32);
+  outline.addRoundedRect(source, radius, radius);
   painter.setClipPath(outline);
   painter.drawImage(source, m_image);
   if (!m_macButtons.isNull() && m_frameGeometry == m_geometry) {

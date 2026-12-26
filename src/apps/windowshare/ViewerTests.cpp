@@ -572,6 +572,13 @@ QJsonObject macMetadata(int enabled = 7)
   return description;
 }
 
+// The 400 x 300 fixture can be letterboxed on a small high-DPI desktop.
+QPointF macClientPoint(const Viewer &viewer, QPointF source)
+{
+  const auto video = viewer.videoRect();
+  return video.topLeft() + QPointF(source.x() * video.width() / 400, source.y() * video.height() / 300);
+}
+
 void testMacWindowFrame()
 {
   Recording recording;
@@ -596,8 +603,10 @@ void testMacWindowFrame()
   );
   makeReady(viewer, recording);
   makeFocused(viewer, recording);
-  const auto press = [&](QPointF p) { mouse(viewer, QEvent::MouseButtonPress, p); };
-  const auto release = [&](QPointF p) { mouse(viewer, QEvent::MouseButtonRelease, p, Qt::LeftButton, Qt::NoButton); };
+  const auto press = [&](QPointF p) { mouse(viewer, QEvent::MouseButtonPress, macClientPoint(viewer, p)); };
+  const auto release = [&](QPointF p) {
+    mouse(viewer, QEvent::MouseButtonRelease, macClientPoint(viewer, p), Qt::LeftButton, Qt::NoButton);
+  };
   const QPointF red(16, 16), yellow(39, 16), green(62, 16), content(180, 120);
   press(red);
   auto invalid = macMetadata();
@@ -607,7 +616,9 @@ void testMacWindowFrame()
   release(red);
   viewer.applyMetadata(macMetadata());
   const auto shot = viewer.grab().toImage();
-  const auto pixel = [&](QPointF p) { return shot.pixelColor((p * shot.devicePixelRatio()).toPoint()); };
+  const auto pixel = [&](QPointF p) {
+    return shot.pixelColor((macClientPoint(viewer, p) * shot.devicePixelRatio()).toPoint());
+  };
   check(
       pixel({0, 0}).alpha() == 0 && pixel(red) == QColor(Qt::red) && pixel(yellow) == QColor(Qt::yellow) &&
           pixel(green) == QColor(Qt::green),
@@ -671,13 +682,30 @@ void testMacWindowFrame()
       "Invalid Mac control bounds acquired a window management target"
   );
   auto toolbar = macMetadata();
-  frame = toolbar["macFrame"].toObject();
-  frame.insert("title", QJsonArray{180, 8, 50, 16});
-  toolbar.insert("macFrame", frame);
+  const MacWindowFrame tall{
+      {QRect(18, 18, 16, 16), QRect(41, 18, 16, 16), QRect(64, 18, 16, 16)}, 7, 16, QRect(180, 18, 50, 16)
+  };
+  toolbar.insert("macFrame", tall.json());
+  Recording unifiedRecording;
   Viewer unified(5, 6, toolbar);
   check(
-      !unified.localWindowFrameAt({110, 16}) && unified.localWindowFrameAt({190, 16}),
+      !unified.localWindowFrameAt({110, 26}) && unified.localWindowFrameAt({190, 26}),
       "Unified toolbar buttons were treated as draggable empty space"
+  );
+  unifiedRecording.attach(unified);
+  makeReady(unified, unifiedRecording);
+  const auto tallShot = unified.grab().toImage();
+  const auto tallPixel = [&](QPointF p) {
+    return tallShot.pixelColor((macClientPoint(unified, p) * tallShot.devicePixelRatio()).toPoint());
+  };
+  for (const QPointF point : {QPointF(5, 6), QPointF(394, 6), QPointF(5, 293), QPointF(394, 293)})
+    check(
+        tallPixel(point).alpha() == 0,
+        "A tall unified toolbar retained the opaque video background around a curved corner"
+    );
+  check(
+      pixel({6, 6}).alpha() > 200 && tallPixel({26, 26}) == QColor(Qt::red),
+      "Taller corner clipping affected the short title bar or obscured the close control"
   );
 }
 
@@ -689,7 +717,7 @@ void testMacWindowState()
     recording.attach(viewer);
     makeReady(viewer, recording);
     makeFocused(viewer, recording);
-    const QPointF position(minimize ? 39 : 62, 16);
+    const auto position = macClientPoint(viewer, {minimize ? 39.0 : 62.0, 16});
     mouse(viewer, QEvent::MouseButtonPress, position);
     mouse(viewer, QEvent::MouseButtonRelease, position, Qt::LeftButton, Qt::NoButton);
     check(
