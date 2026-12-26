@@ -592,6 +592,163 @@ QPointF macClientPoint(const Viewer &viewer, QPointF source)
   return video.topLeft() + QPointF(source.x() * video.width() / 400, source.y() * video.height() / 300);
 }
 
+void testBlankDragSurface()
+{
+  Recording recording;
+  auto surface = Viewer::prepareDragSurface(-1);
+  recording.attach(*surface);
+  QCoreApplication::processEvents();
+  auto description = macMetadata();
+  description.insert("windowDrag", 82);
+  surface->applyMetadata(description);
+  surface->receiveFrame(frame(), 0);
+  const auto handle = surface->internalWinId();
+  check(
+      handle && surface->isVisible() && surface->windowFlags().testFlag(Qt::WindowTransparentForInput) &&
+          surface->windowFlags().testFlag(Qt::WindowDoesNotAcceptFocus) &&
+          surface->testAttribute(Qt::WA_ShowWithoutActivating) && surface->focusPolicy() == Qt::NoFocus &&
+          surface->grab().toImage().pixelColor(0, 0).alpha() == 0 && !surface->geometryRevision() &&
+          !surface->firstFramePainted() && !surface->framePaintSerial() && recording.events.empty(),
+      "The unbound surface had content, an owner or input"
+  );
+  check(!surface->bindDragSurface(71, 2, description), "A regular export acquired the blank surface");
+  description.insert("splitDrag", true);
+  check(
+      !surface->bindDragSurface(0, 2, description) && !surface->bindDragSurface(71, 0, description),
+      "An empty owner bound the surface"
+  );
+  auto remote = description;
+  remote.insert("phase", "remote");
+  check(!surface->bindDragSurface(71, 2, remote), "A committed viewer bypassed placement");
+  check(
+      surface->bindDragSurface(71, 2, description) && !surface->bindDragSurface(72, 3, description) &&
+          surface->internalWinId() == handle && surface->provisionalWindowDrag() && !surface->framePaintSerial(),
+      "Opening a split drag must bind exactly once to the existing passive surface"
+  );
+  makeReady(*surface, recording);
+  check(
+      surface->internalWinId() == handle && surface->grab().toImage().pixelColor(128, 98).alpha() == 0 &&
+          recording.events.back().session == 71 && recording.events.back().epoch == 2,
+      "Before placement the first decoded frame must remain covered and name only the new owner"
+  );
+  surface->committed();
+  check(
+      !surface->windowFlags().testFlag(Qt::WindowTransparentForInput) &&
+          !surface->windowFlags().testFlag(Qt::WindowDoesNotAcceptFocus) && surface->internalWinId() == handle,
+      "Commit must restore normal interaction on the exact surface"
+  );
+  auto abandoned = Viewer::prepareDragSurface(-1);
+  abandoned->close();
+  check(!abandoned->bindDragSurface(71, 2, description), "A dismissed preparation was reused");
+}
+
+void testWindowDragSlices()
+{
+  auto description = macMetadata();
+  description.insert("windowDrag", 82);
+  Recording recording;
+  Viewer viewer(1, 2, description);
+  recording.attach(viewer);
+  check(viewer.canSliceDrag(), "Mac controls are required for a split surface");
+  viewer.setDragSlice(1, {}, false);
+  makeReady(viewer, recording);
+  const auto alpha = [&viewer](double y) {
+    const auto shot = viewer.grab().toImage();
+    return shot.pixelColor(shot.width() / 2, qRound(y * shot.height())).alpha();
+  };
+  check(alpha(.5) == 0, "The unplaced viewer flashed a whole window");
+  viewer.setDragSlice(.5, QPointF(.5, .05), false);
+  check(alpha(.2) == 0 && alpha(.75) == 255, "The outbound slice did not expose only the top half");
+  viewer.setDragSlice(-.5, {}, false);
+  check(alpha(.2) == 255 && alpha(.75) == 0, "The return slice did not expose only the bottom half");
+  viewer.setDragSlice(0);
+  check(
+      waitUntil([&] { return viewer.dragSliceSettled(); }) && alpha(.2) == 255 && alpha(.75) == 255,
+      "Drop did not wait for the fully painted surface"
+  );
+  const auto native = viewer.internalWinId();
+  int frames = 0;
+  viewer.onDragFrame = [&] { ++frames; };
+  const auto clear = viewer.grab().toImage();
+  (void)viewer.grab();
+  check(!frames && waitUntil([&] { return frames == 1; }), "Two paints did not queue a single frame wakeup");
+  viewer.onDragFrame = {};
+  viewer.setDragSlice(.5, QPointF(.5, .05), false);
+  viewer.releaseDragSlice(QRect(-10, 20, 200, 100), {90, 90});
+  const auto released = viewer.grab().toImage();
+  check(waitUntil([&] { return viewer.dragSliceSettled(); }), "Released frame did not settle");
+  const auto held = viewer.grab().toImage();
+  const QRect cursor(held.width() / 2, qRound(.7 * held.height()), held.width() / 12, held.height() / 10);
+  check(
+      held.copy(cursor) != clear.copy(cursor) && held.copy(cursor) == released.copy(cursor),
+      "The visible pointer vanished or moved while settling a clamped drop"
+  );
+  viewer.releaseDragSlice(QRect(0, 0, 200, 100), {201, 90});
+  check(viewer.grab().toImage() == clear, "Release painted outside the actual client");
+  viewer.releaseDragSlice(QRect(0, 0, 200, 100), {100, 70});
+  check(recording.count(MessageType::Input, "button") == 0, "The display layer sent a button");
+  viewer.onDragFrame = [&] { ++frames; };
+  (void)viewer.grab();
+  viewer.setAttribute(Qt::WA_UnderMouse, false);
+  viewer.committed();
+  check(viewer.grab().toImage().copy(cursor) == held.copy(cursor), "Commit hid the pointer before native arrival");
+  QEvent leave(QEvent::Leave);
+  QCoreApplication::sendEvent(&viewer, &leave);
+  QCoreApplication::processEvents();
+  check(frames == 1, "Queued preview wakeup escaped a commit");
+  viewer.onDragFrame = {};
+  check(
+      viewer.internalWinId() == native && viewer.grab().toImage() == clear,
+      "Commit left a duplicate pointer or recreated the placed window"
+  );
+  viewer.releaseDragSlice(QRect(0, 0, 200, 100), {100, 70});
+  check(viewer.grab().toImage() == clear, "Late release changed the committed window");
+  Recording abandoned;
+  Viewer cancelled(3, 4, description);
+  abandoned.attach(cancelled);
+  makeReady(cancelled, abandoned);
+  cancelled.setDragSlice(.5, {}, false);
+  cancelled.committed();
+  const auto restored = cancelled.grab().toImage();
+  check(
+      restored.pixelColor(restored.width() / 2, restored.height() / 4).alpha() == 255,
+      "The committed viewer retained a provisional crop"
+  );
+  Recording missed;
+  Viewer noEnter(5, 6, description);
+  missed.attach(noEnter);
+  makeReady(noEnter, missed);
+  const auto empty = noEnter.grab().toImage();
+  noEnter.releaseDragSlice(QRect(0, 0, 200, 100), {100, 70});
+  noEnter.setAttribute(Qt::WA_UnderMouse, false);
+  noEnter.committed();
+  check(
+      noEnter.grab().toImage() != empty && waitUntil([&] { return noEnter.grab().toImage() == empty; }),
+      "A missing native pointer event left a stationary release indicator"
+  );
+  viewer.coverReturnGrab(true, false, .35);
+  check(alpha(.2) == 0 && alpha(.75) == 255, "The partial native strip failed to follow the remote grip");
+  viewer.coverReturnGrab(true, false, NAN);
+  check(alpha(.2) == 0 && alpha(.75) == 255, "Invalid offset changed the painted surface");
+  viewer.coverReturnGrab(false);
+  check(alpha(.2) == 255, "Reversing before crossing left a partial strip");
+  viewer.coverReturnGrab(true, false, .35);
+  check(waitUntil([&] { return alpha(.2) == 255; }), "An abandoned approach left a clipped native strip");
+  viewer.coverReturnGrab(true);
+  check(alpha(.2) == 255 && !viewer.dragSliceSettled(), "Return removed the entire tail before the Mac moved");
+  check(
+      waitUntil([&] { return alpha(.2) == 0 && alpha(.75) == 0; }), "The parked native viewer showed a second title bar"
+  );
+  viewer.coverReturnGrab(true, true);
+  check(alpha(.98) == 0, "A compositor reposition on native end revealed the parked window");
+  viewer.coverReturnGrab(false);
+  check(alpha(.2) == 255, "A cancelled return left the viewer transparent");
+  viewer.coverReturnGrab(true);
+  check(
+      waitUntil([&] { return alpha(.75) == 0; }) && waitUntil([&] { return alpha(.75) == 255; }),
+      "Lost return heartbeat left an invisible viewer"
+  );
+}
 void testMacWindowFrame()
 {
   Recording recording;
@@ -1932,6 +2089,8 @@ int main(int argc, char **argv)
     testFocusedClipboardLifetime();
     testMappingAndReadiness();
     testProvisionalWindowDrag();
+    testBlankDragSurface();
+    testWindowDragSlices();
     testMacWindowFrame();
     testRetinaWindowFrame();
     testMacWindowState();

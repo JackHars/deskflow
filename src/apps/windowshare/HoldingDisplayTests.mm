@@ -40,7 +40,6 @@ void check(bool condition, const char *message)
 void relocationTransactions()
 {
   using namespace deskflow::windowshare;
-  using WindowRect = deskflow::windowshare::Rect;
   using Status = HoldingRelocationResult::Status;
   struct Fixture
   {
@@ -60,10 +59,10 @@ void relocationTransactions()
           afterJournal();
         return journal;
       };
-      access.place = [&](WindowRect destination, std::function<void(bool)> complete) {
+      access.place = [&](HoldingPlacement plan, std::function<void(bool)> complete) {
         check(calls == std::vector<std::string>{"journal"}, "one durable journal precedes native relocation");
         calls.push_back("place");
-        window->frame = destination;
+        window->frame = plan.destination;
         if (afterPlace)
           afterPlace();
         complete(placed);

@@ -61,12 +61,12 @@ struct LocalWindowDragCore::State
   bool stopped = false, checking = false, holding = false, upMatched = false, upRouted = false, transferring = false;
   std::uint64_t next = 0, lastBoundary = 0, nativeThrough = 0;
   std::uint8_t topInset = 0;
-  struct TopPressure
+  struct VerticalPressure
   {
     std::uint64_t sequence;
     std::int32_t y;
   };
-  std::optional<TopPressure> pressure;
+  std::optional<VerticalPressure> pressure;
   std::optional<WindowDragEdgeCandidate> candidate;
   std::optional<WindowDragEdgeMailbox::Observation> returnBoundary;
   std::optional<OriginalInputCaptured> returnDown;
@@ -77,7 +77,7 @@ struct LocalWindowDragCore::State
   std::uint64_t lastReturnOffer = 0;
   std::optional<LocalWindowDrag> sent;
   std::optional<OriginalInputCaptured> released;
-  Clock::time_point deadline{}, lastSent{}, gateLost{};
+  Clock::time_point deadline{}, lastSent{}, gateLost{}, nextProgress{};
 
   bool canHoldMotion() const
   {
@@ -118,6 +118,7 @@ struct LocalWindowDragCore::State
     upMatched = upRouted = transferring = false;
     gateLost = {};
     nativeThrough = 0;
+    nextProgress = {};
     pressure.reset();
     motionOff();
   }
@@ -185,12 +186,50 @@ struct LocalWindowDragCore::State
         (sent->returnOffer != value.offer || value.phase == LocalWindowMove::Phase::Cancel))
       cancel();
   }
+  bool returnActive() const
+  {
+    return !stopped && !sent && channel && channel->supportsWindowMove() && providers.mailbox && returnDown &&
+           returnDownObserved && returnRoute && returnDown->input.live() && returnRoute->live() && returnMove &&
+           Clock::now() < returnDeadline && returnMove->offer > lastReturnOffer && next != maximumDrag &&
+           (returnMove->phase == LocalWindowMove::Phase::Begin || returnMove->phase == LocalWindowMove::Phase::Motion);
+  }
+  // A native frame can hit the work-area clamp before the held pointer
+  // reaches the boundary. Report the dispatched pointer only for the same
+  // live remote press. This neither publishes nor consumes an edge.
+  void returnProgress(const OriginalInputRouted &value)
+  {
+    const auto &record = value.input.record;
+    const auto *motion = std::get_if<OriginalInputMotion>(&record.payload);
+    if (!motion || motion->dragButton != 0 || !returnDown || Clock::now() < nextProgress ||
+        (record.flags & (originalKey::shiftFlag | originalKey::controlFlag | originalKey::optionFlag |
+                         originalKey::commandFlag | originalKey::functionFlag)) ||
+        !returnActive() || !channel->supportsWindowProgress() || !returnOrigin ||
+        qEnvironmentVariableIntValue("DESKFLOW_WINDOWSHARE_LOCAL_DRAG_PATCH") != 1)
+      return;
+    const auto press = returnDown->input.record.sequence;
+    const auto &origin = returnRoute->route;
+    const auto &route = value.route;
+    if (record.epoch != returnDown->input.record.epoch || record.sequence <= press ||
+        returnOrigin->offer != returnMove->offer || !origin.pointKnown ||
+        !returnOrigin->frame.contains(origin.x, origin.y) || !value.live() ||
+        route.kind != OriginalInputRouteKind::Motion || !route.pointKnown ||
+        route.stamp != OriginalInputStamp{record.epoch, record.sequence, 1} ||
+        route.outcome != OriginalInputRouteOutcome::Dispatched ||
+        origin.outcome != OriginalInputRouteOutcome::Dispatched || route.server != origin.server ||
+        route.recipient != origin.recipient || route.ticket.incarnation() != origin.ticket.incarnation() ||
+        route.ticket.fingerprint() != origin.ticket.fingerprint() ||
+        policy.windowSharePeer(route.ticket.fingerprint()) != std::optional(returnMove->peer))
+      return;
+    const LocalWindowMoveProgress progress{returnMove->offer, record.epoch, press, record.sequence, route.x, route.y};
+    if (!admitted() || !returnActive() || returnMove->offer != progress.offer || !value.live() ||
+        returnDown->input.record.epoch != progress.captureEpoch || returnDown->input.record.sequence != press)
+      return;
+    nextProgress = Clock::now() + std::chrono::milliseconds(8);
+    channel->sendWindowMoveProgress(progress);
+  }
   void beginReturn()
   {
-    if (sent || !channel || !channel->supportsWindowMove() || !providers.mailbox || !returnDown ||
-        !returnDownObserved || !returnRoute || !returnDown->input.live() || !returnRoute->live() || !returnMove ||
-        Clock::now() >= returnDeadline || returnMove->offer <= lastReturnOffer || next == maximumDrag ||
-        (returnMove->phase != LocalWindowMove::Phase::Begin && returnMove->phase != LocalWindowMove::Phase::Motion))
+    if (!returnActive())
       return;
     const auto edge = providers.mailbox->read();
     const auto &record = returnDown->input.record;
@@ -335,22 +374,38 @@ struct LocalWindowDragCore::State
       const bool queuedNative = !value.windowDragMotionHeld && record.sequence <= nativeThrough;
       const bool preparingTop = !holding && !sent->returnOffer && sent->side == WindowDragEdgeSide::Top &&
                                 sent->sourceY == sent->source.y && canHoldMotion();
-      if (preparingTop) {
-        // The mapped native cursor can move horizontally along the top, but
-        // y is clamped to the edge until the first paint. Retain just the
-        // vertical distance from the same raw stream. Do not move the preview
-        // or withhold AppKit events before that exact acknowledgement.
-        if (value.windowDragMotionHeld || motion->dragButton != 0 || motion->dy > 0 ||
+      const bool preparingReturn = !holding && sent->returnOffer && sent->side == WindowDragEdgeSide::Bottom &&
+                                   returnBoundary && canHoldMotion();
+      if (preparingTop || preparingReturn) {
+        // Both native cursors clamp at a vertical boundary. Keep the exact
+        // distance from the one raw stream while the first paint is being
+        // verified. Never suppress events or change the pending command.
+        if (value.windowDragMotionHeld || motion->dragButton != 0 || (preparingTop ? motion->dy > 0 : motion->dy < 0) ||
             value.translation.stamp != OriginalInputStamp{record.epoch, record.sequence, 0} ||
             value.translation.parts > 1 || (pressure && record.sequence <= pressure->sequence) ||
             (record.flags & (originalKey::shiftFlag | originalKey::controlFlag | originalKey::optionFlag |
                              originalKey::commandFlag | originalKey::functionFlag)))
           return cancel();
         const auto y = std::int64_t(pressure ? pressure->y : sent->destinationY);
-        const auto dy = std::max(std::int64_t(INT32_MIN), motion->dy);
-        pressure = TopPressure{
-            record.sequence, static_cast<std::int32_t>(std::max(std::int64_t(sent->destination.y), y + dy))
-        };
+        const auto dy = std::clamp(motion->dy, std::int64_t(INT32_MIN), std::int64_t(INT32_MAX));
+        const auto top = std::int64_t(sent->destination.y);
+        const auto bottom = std::min(top + sent->destination.height - 1, std::int64_t(INT32_MAX));
+        pressure = VerticalPressure{record.sequence, static_cast<std::int32_t>(std::clamp(y + dy, top, bottom))};
+        // TopGrip has already established the local native title bar. A
+        // presentation update may move pixels during the placement check,
+        // never replace sent, grant a lease, refresh liveness or withhold
+        // movement. Drop still needs the exact initial Ready and real up.
+        if (preparingTop && topInset && channel && channel->supportsWindowProgress() &&
+            qEnvironmentVariableIntValue("DESKFLOW_WINDOWSHARE_LOCAL_DRAG_PATCH") == 1 && pressure->y != y &&
+            Clock::now() >= nextProgress) {
+          auto progress = *sent;
+          progress.kind = LocalWindowDrag::Kind::Progress;
+          progress.sequence = record.sequence;
+          progress.destinationY = pressure->y;
+          nextProgress = Clock::now() + std::chrono::milliseconds(8);
+          if (!contextCurrent() || !channel->sendWindowDrag(progress))
+            return cancel();
+        }
         return;
       }
       if (!value.windowDragMotionHeld && !queuedNative) {
@@ -429,6 +484,8 @@ struct LocalWindowDragCore::State
   }
   void routed(const OriginalInputRouted &value)
   {
+    if (!sent && returnDown && returnMove)
+      returnProgress(value);
     if (!sent && returnDown && value.input.record.epoch == returnDown->input.record.epoch &&
         value.input.record.sequence == returnDown->input.record.sequence) {
       if (value.live() && value.route.kind == OriginalInputRouteKind::Button &&
@@ -528,8 +585,8 @@ struct LocalWindowDragCore::State
         return cancel();
       }
       nativeThrough = armed->sequence;
-      if (candidate) {
-        auto latest = command(*candidate, sent->drag, sent->windowSharePin);
+      if (candidate || (returnBoundary && pressure)) {
+        auto latest = candidate ? command(*candidate, sent->drag, sent->windowSharePin) : *sent;
         if (!sent->sameDrag(latest) || latest.sequence > nativeThrough)
           return cancel();
         if (pressure) {
@@ -793,6 +850,30 @@ struct LocalWindowDragHost::State
           value.returnOffer ? WindowDragDirection::Return : WindowDragDirection::Export
       };
       const auto requested = *binding;
+      const bool top = value.side == WindowDragEdgeSide::Top && !value.returnOffer && providers.topGrip;
+      auto sendGrip = [&](std::int32_t grip) {
+        const auto inset = std::int64_t(grip) - value.source.y;
+        return inset >= 1 && inset <= UINT8_MAX && binding == requested && admitted() && binding == requested &&
+               !release && current == value && channel &&
+               channel->sendWindowDragStatus(
+                   {LocalWindowDragStatus::Kind::TopGrip, value, static_cast<std::uint8_t>(inset)}
+               );
+      };
+      std::optional<std::int32_t> early;
+      if (top && providers.earlyGrip && channel && channel->supportsWindowProgress()) {
+        const auto read = providers.earlyGrip;
+        try {
+          early = read(requested);
+        } catch (...) {
+          return cancel();
+        }
+        if (binding != requested)
+          return;
+        if (early && !sendGrip(*early))
+          return cancel();
+        if (!admitted() || binding != requested)
+          return cancel();
+      }
       const auto prepare = providers.prepare;
       const auto cleanup = providers.cancel;
       bool prepared = false;
@@ -814,7 +895,7 @@ struct LocalWindowDragHost::State
               channel->close(QStringLiteral("Late window drag cleanup failed"));
           }
         }
-      } else if (value.side == WindowDragEdgeSide::Top && !value.returnOffer && providers.topGrip) {
+      } else if (top) {
         const auto read = providers.topGrip;
         std::optional<std::int32_t> grip;
         try {
@@ -823,11 +904,9 @@ struct LocalWindowDragHost::State
         }
         if (binding != requested)
           return;
-        const auto inset = std::int64_t(grip.value_or(value.source.y)) - value.source.y;
-        if (!grip || inset < 1 || inset > UINT8_MAX || !admitted() || !channel ||
-            !channel->sendWindowDragStatus(
-                {LocalWindowDragStatus::Kind::TopGrip, value, static_cast<std::uint8_t>(inset)}
-            ))
+        // A first local observation can only preserve the native press.
+        // It cannot stand in for the exact prepared source or remote paint.
+        if (!grip || (early ? *grip != *early || !admitted() : !sendGrip(*grip)))
           cancel();
       }
       return;
@@ -838,6 +917,18 @@ struct LocalWindowDragHost::State
     if (!admitted()) {
       cancel();
       return;
+    }
+    if (value.kind == LocalWindowDrag::Kind::Progress) {
+      if (release || committed || !providers.motion)
+        return;
+      const auto callback = providers.motion;
+      const auto owner = *binding;
+      try {
+        callback(owner, value);
+      } catch (...) {
+        cancel();
+      }
+      return; // Keep current, deadline, and lastRead bound to the real command.
     }
     current = value;
     lastRead = Clock::now();
@@ -962,6 +1053,34 @@ struct LocalWindowDragHost::State
     else
       tryDrop();
   }
+  void approach(const LocalWindowMoveProgress &progress)
+  {
+    const auto matching = [&] {
+      return !stopped && !current && !binding && !release && press && !press->window &&
+             press->captureEpoch == progress.captureEpoch && press->sequence == progress.pressSequence && nativeMove &&
+             nativeMove->offer == progress.offer &&
+             (nativeMove->phase == LocalWindowMove::Phase::Begin || nativeMove->phase == LocalWindowMove::Phase::Motion
+             ) &&
+             channel && channel->supportsWindowProgress() && channel->supportsWindowMove();
+    };
+    if (checking || !providers.approach || !providers.admission || !providers.connection || !matching())
+      return;
+    const auto check = providers.admission;
+    const auto read = providers.connection;
+    const auto show = providers.approach;
+    checking = true;
+    std::optional<AuthenticatedPeerObservation> peer;
+    try {
+      if (check() && matching())
+        peer = read();
+    } catch (...) {
+    }
+    checking = false;
+    if (matching() && peer && peer->live() && peer->ticket().fingerprint() == nativeMove->peer) {
+      const auto move = *nativeMove;
+      show(move, progress);
+    }
+  }
   void pointer(const LocalWindowPointer &value)
   {
     if (!stopped && current && binding && press && providers.drop && validLocalWindowPointer(value) &&
@@ -1012,6 +1131,10 @@ LocalWindowDragHost::LocalWindowDragHost(LocalInputChannel &channel, LocalInputP
   m_state->policy = std::move(policy);
   m_state->providers = std::move(providers);
   const std::weak_ptr<State> weak = m_state;
+  channel.onWindowMoveProgress = [weak](const LocalWindowMoveProgress &progress) {
+    if (const auto state = weak.lock())
+      state->approach(progress);
+  };
   channel.onWindowDrag = [weak](const LocalWindowDrag &drag) {
     if (const auto state = weak.lock())
       state->receive(drag);

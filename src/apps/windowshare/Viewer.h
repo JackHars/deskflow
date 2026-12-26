@@ -12,6 +12,7 @@
 #include "MediaMetrics.h"
 #include "WaylandViewport.h"
 #include "WindowFamily.h"
+#include <QElapsedTimer>
 #include <QImage>
 #include <QInputMethodEvent>
 #include <QJsonObject>
@@ -76,6 +77,10 @@ class Viewer final : public QWidget
 public:
   Viewer(std::uint64_t session, std::uint64_t epoch, const QJsonObject &metadata, QWidget *parent = nullptr);
   ~Viewer() override;
+  // A blank, unbound Wayland toplevel can finish its compositor map
+  // effect before the drag arrives. It has no session or input route.
+  static std::unique_ptr<Viewer> prepareDragSurface(int screen);
+  bool bindDragSurface(std::uint64_t session, std::uint64_t epoch, const QJsonObject &metadata);
   void applyMetadata(const QJsonObject &metadata);
   void attachFamilyParent(Viewer *parent);
   void setFamilyBlocked(bool blocked);
@@ -103,6 +108,19 @@ public:
     return m_videoPaused;
   }
   void committed();
+  // Fraction of a draggable window beyond the shared edge. Positive
+  // offsets expose its top on Ubuntu, negative ones its bottom on macOS.
+  void setDragSlice(double offset, std::optional<QPointF> grip = {}, bool animate = true);
+  void releaseDragSlice(const QRect &placed, QPoint pointer);
+  void coverReturnGrab(bool covered, bool ending = false, double offset = 1);
+  bool dragSliceSettled() const
+  {
+    return !m_sliceTimer.isActive() && m_paintedOffset == m_sliceOffset;
+  }
+  bool canSliceDrag() const
+  {
+    return m_windowDrag && m_macFrame && !m_macButtons.isNull();
+  }
   void focusAcknowledged(std::uint64_t revision, std::uint64_t request);
   void keyboardRoute(const KeyboardRouteControl &control);
   bool allForwardingFenced(const KeyboardRouteBinding &binding) const;
@@ -116,6 +134,14 @@ public:
   std::optional<QPointF> mapWaylandSurface(const GnomeViewportState &expected, QPointF point) const;
   std::optional<GnomePreparationTarget> waylandPreparationTarget() const;
   std::optional<GnomePreparationTarget> waylandDragTarget() const;
+  // A real compositor map with no decoded-frame evidence. This type
+  // deliberately cannot be passed to input preparation or activation.
+  struct MappedPreview
+  {
+    QString association;
+    std::uint64_t geometry, surface;
+  };
+  std::optional<MappedPreview> mappedDragPreview() const;
   std::uint64_t framePaintSerial() const
   {
     return m_framePaintSerial;
@@ -137,6 +163,7 @@ public:
   // Coalesced owner-thread notification, after the invalidating event unwinds.
   // A snapshot/map query still rechecks all state synchronously at use.
   std::function<void()> onViewportInvalidated;
+  std::function<void()> onDragFrame;
   // Synchronous revocation for a retained private queue receipt, before a
   // resume acknowledgement or any newly forwarded input can be emitted.
   std::function<void()> onForwardingFenceChanged;
@@ -191,14 +218,21 @@ protected:
   void closeEvent(QCloseEvent *event) override;
 
 private:
+  Viewer(std::uint64_t session, std::uint64_t epoch, const QJsonObject &metadata, QWidget *parent, bool blank);
   void applyWindowFrame(const QJsonObject &metadata, QSizeF source, bool firstMetadata);
   void paintWindowFrame(QPainter &painter);
+  void notifyDragFrame();
+  bool m_dragFramePending = false;
   void updateFrameHover(std::optional<QPointF> point);
   void pressWindowFrame(QMouseEvent *event, int clickCount, QPointF source);
   void releaseWindowFrame(QMouseEvent *event);
   void toggleZoom();
   int frameButtonAt(QPointF source) const;
   Qt::Edges frameEdges(QPointF source) const;
+  QTimer m_sliceTimer, m_coverTimer;
+  QElapsedTimer m_sliceClock;
+  std::optional<QPointF> m_sliceGrip, m_releaseGrip;
+  double m_sliceOffset = 0, m_sliceTarget = 0, m_paintedOffset = 0;
   std::optional<MacWindowFrame> m_macFrame;
   QImage m_macButtons;
   int m_hoverButton = -1, m_pressedButton = -1;
@@ -222,7 +256,7 @@ private:
   QRectF m_paintedVideo;
   double m_paintedDpr = 0;
   bool m_viewportClosed = false;
-  std::optional<WaylandViewportGeometry> m_paintedWayland;
+  std::optional<WaylandViewportGeometry> m_mappedWayland, m_paintedWayland;
   std::optional<WaylandWindowAssociation> m_waylandAssociation;
   std::unique_ptr<WaylandPreviewFrame> m_previewFrame;
   QTimer m_viewportNotification;
@@ -256,7 +290,9 @@ private:
   void mouseButtonDown(QMouseEvent *event, int clickCount);
   static int buttonCode(Qt::MouseButton button);
 
-  const std::uint64_t m_session, m_epoch;
+  // Set at construction or once by bindDragSurface, never reassigned.
+  std::uint64_t m_session, m_epoch;
+  bool m_blank = false;
   std::uint64_t m_geometry = 0, m_frameGeometry = 0, m_paintedGeometry = 0;
   std::uint64_t m_windowDrag = 0;
   std::uint64_t m_framePaintSerial = 0;
@@ -292,6 +328,7 @@ private:
   QThread m_decodeThread;
   QObject *m_decodeWorker = nullptr;
   std::shared_ptr<VideoDecoder> m_decoder;
+  bool m_smallPreview = false, m_firstPacketLogged = false;
   int m_pendingFrames = 0, m_decodeErrors = 0;
   qsizetype m_pendingBytes = 0;
   std::optional<MediaMetrics> m_mediaMetrics;

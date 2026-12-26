@@ -27,13 +27,6 @@
 #include <thread>
 #include <vector>
 
-extern "C"
-{
-  using CGSConnectionID = int;
-  CGError CGSSetConnectionProperty(CGSConnectionID cid, CGSConnectionID targetCID, CFStringRef key, CFTypeRef value);
-  int _CGSDefaultConnection();
-}
-
 template <class T> class CondVar;
 class EventQueueTimer;
 class Mutex;

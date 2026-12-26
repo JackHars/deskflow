@@ -1425,6 +1425,24 @@ void windowMove()
 {
   const auto begin = fixtureMove();
   const auto wire = movePayload(begin);
+  {
+    LocalWindowMoveGate gate;
+    LocalWindowMoveProgress progress{begin.offer, 12, 41, 42, -105, 799};
+    check(!gate.progress(progress) && gate.accept(begin), "An unowned progress sample created a native grab");
+    auto invalid = progress;
+    ++invalid.offer;
+    check(!gate.progress(invalid), "A different offer moved the current preview");
+    invalid = progress;
+    invalid.sequence = invalid.pressSequence;
+    check(
+        !gate.progress(invalid) && gate.progress(progress) && !gate.progress(progress),
+        "Only ordered motion after the press may advance the preview"
+    );
+    auto cancel = begin;
+    cancel.phase = LocalWindowMove::Phase::Cancel;
+    ++progress.sequence;
+    check(gate.accept(cancel) && !gate.progress(progress), "Motion revived a cancelled native grab");
+  }
   check(
       wire.size() == 112 && wire.mid(88, 16) == QByteArray::fromHex("ffffff9c00000014fffffe0c00000000"),
       "Native move fixed-width signed layout changed"
@@ -1552,6 +1570,28 @@ void windowDrag()
             !validLocalWindowDragStatus({Kind::TopGrip, begin, 42}) &&
             !validLocalWindowDragStatus({Kind::Ready, top, 42}),
         "Only a top Begin may carry a native grip"
+    );
+    LocalWindowDragGate progressGate;
+    auto sample = top;
+    sample.kind = LocalWindowDrag::Kind::Progress;
+    ++sample.sequence;
+    --sample.destinationY;
+    auto invalid = sample;
+    ++invalid.destinationX;
+    check(
+        progressGate.accept(top) && !progressGate.accept(invalid) && progressGate.accept(sample) &&
+            !progressGate.accept(sample) && !progressGate.matchesReply(sample) && progressGate.matchesReply(top) &&
+            !validLocalWindowDragStatus({Kind::Cancelled, sample}),
+        "Progress must not supersede the pending command or admit replies"
+    );
+    auto held = top;
+    held.kind = LocalWindowDrag::Kind::Hold;
+    auto armed = sample;
+    armed.kind = LocalWindowDrag::Kind::Motion;
+    ++sample.sequence;
+    check(
+        progressGate.accept(held) && progressGate.accept(armed) && !progressGate.accept(sample),
+        "Only pre-arm progress may precede the same real captured motion"
     );
     ++top.sourceY;
     check(!validLocalWindowDragStatus({Kind::TopGrip, top, 42}), "Reject an interior drag position");

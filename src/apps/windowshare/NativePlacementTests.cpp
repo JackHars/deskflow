@@ -1292,7 +1292,7 @@ struct RelocationFixture
 {
   HoldingRelocationWindow window{{71, 2}, 9, 9, {400, 188, 640, 448}};
   HoldingResizeDisplay display{42, {1440, -1, 4096, 4096}};
-  bool live = true, journal = true;
+  bool live = true, journal = true, resize = false;
   int writes = 0, completions = 0;
   deskflow::windowshare::Rect destination;
   HoldingRelocationResult result;
@@ -1310,10 +1310,11 @@ struct RelocationFixture
       };
     access.display = [&] { return std::optional(display); };
     access.persist = [&] { return journal; };
-    access.place = [&](deskflow::windowshare::Rect requested, std::function<void(bool)> complete) {
+    access.place = [&](HoldingPlacement requested, std::function<void(bool)> complete) {
       check(journal, "durable recovery precedes native mutation");
       ++writes;
-      destination = requested;
+      destination = requested.destination;
+      resize = requested.resize;
       nativeComplete = std::move(complete);
     };
     relocateHoldingWindow({71, 2}, 9, std::move(access), [&](HoldingRelocationResult observed) {
@@ -1343,7 +1344,7 @@ void asynchronousWindowReads()
     initial(std::nullopt);
     check(f.reads.size() == 1 && f.completions == 0, "duplicate initial observations cannot cancel the next stage");
     f.nextRead()(f.window);
-    check(f.writes == 1 && f.completions == 0, "verified preparation submits exactly one move");
+    check(f.writes == 1 && !f.resize && f.completions == 0, "verified visible source needs only a move");
     f.window.frame = f.destination;
     f.nativeComplete(true);
     f.nativeComplete(false);
@@ -1388,6 +1389,18 @@ void asynchronousWindowReads()
 void ownershipAcrossYield()
 {
   using Status = HoldingRelocationResult::Status;
+  for (const bool wide : {true, false}) {
+    RelocationFixture f;
+    (wide ? f.window.frame.width : f.window.frame.height) = 4096.25;
+    f.start();
+    check(
+        f.writes == 1 && f.resize && (wide ? f.destination.width : f.destination.height) == 4096,
+        "even a fractional overflow must retain the guarded resize before moving"
+    );
+    f.window.frame = f.destination;
+    f.nativeComplete(true);
+    check(f.completions == 1 && f.result.status == Status::Applied, "a contained resized frame can commit");
+  }
   {
     RelocationFixture f;
     f.start();

@@ -116,10 +116,12 @@ enum class LocalInputPhase
 // are separately negotiated. Mapped delivery additionally requires full input.
 inline constexpr std::uint64_t localInputKeyboardCapability = 1, localInputFullCapability = 2,
                                localInputMappedCapability = 4, localInputWindowPointerCapability = 8,
-                               localInputWindowDragCapability = 16, localInputWindowMoveCapability = 32;
+                               localInputWindowDragCapability = 16, localInputWindowMoveCapability = 32,
+                               localInputWindowProgressCapability = 64;
 inline constexpr std::uint64_t localInputKnownCapabilities =
     localInputKeyboardCapability | localInputFullCapability | localInputMappedCapability |
-    localInputWindowPointerCapability | localInputWindowDragCapability | localInputWindowMoveCapability;
+    localInputWindowPointerCapability | localInputWindowDragCapability | localInputWindowMoveCapability |
+    localInputWindowProgressCapability;
 
 struct LocalInputLimits
 {
@@ -176,10 +178,12 @@ public:
   // every input lease phase. No original-input authorizer is invoked.
   bool sendWindowPointer(const LocalWindowPointer &pointer);
   bool supportsWindowDrag() const;
+  bool supportsWindowProgress() const;
   bool sendWindowDrag(const LocalWindowDrag &drag);
   bool sendWindowDragStatus(const LocalWindowDragStatus &status);
   bool supportsWindowMove() const;
   bool sendWindowMove(const LocalWindowMove &);
+  bool sendWindowMoveProgress(const LocalWindowMoveProgress &);
   // Owner Qt thread only; wrong-thread, stale and unauthenticated queries deny.
   // Does not invoke callbacks or refresh the authenticated-read deadline.
   std::optional<LocalInputAuthenticatedIdentity> authenticatedIdentity() const;
@@ -244,6 +248,7 @@ public:
   std::function<void(const LocalWindowDrag &)> onWindowDrag;
   std::function<void(const LocalWindowDragStatus &)> onWindowDragStatus;
   std::function<void(const LocalWindowMove &)> onWindowMove;
+  std::function<void(const LocalWindowMoveProgress &)> onWindowMoveProgress;
   std::function<void(const LocalInputOffer &)> onOffer;
   std::function<void(const LocalInputLease &)> onCandidate, onQuiesced;
   std::function<void(const LocalInputLease &, const LocalInputTarget &)> onInputTarget;

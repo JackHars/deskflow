@@ -79,7 +79,7 @@ bool currentWaylandAssociation(
 class WaylandPreviewFrame final
 {
 public:
-  WaylandPreviewFrame(QWindow *window, const WaylandViewportGeometry &expected);
+  WaylandPreviewFrame(QWindow *window, const WaylandViewportGeometry &expected, std::function<void()> notify = {});
   ~WaylandPreviewFrame();
   WaylandPreviewFrame(const WaylandPreviewFrame &) = delete;
   WaylandPreviewFrame &operator=(const WaylandPreviewFrame &) = delete;
@@ -90,6 +90,7 @@ public:
 
 private:
   wl_callback *m_callback = nullptr;
+  std::function<void()> m_notify;
   bool m_ready = false;
 };
 

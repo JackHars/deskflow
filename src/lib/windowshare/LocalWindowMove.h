@@ -49,6 +49,19 @@ inline bool validLocalWindowMove(const LocalWindowMove &value)
          std::int64_t(value.frame.y) + value.frame.height - 1 <= INT32_MAX &&
          std::any_of(value.peer.begin(), value.peer.end(), [](auto b) { return b != 0; });
 }
+// A routed position from the original remote press. Visible motion only,
+// scoped to an existing native offer. It cannot create a grab or cross an edge.
+struct LocalWindowMoveProgress
+{
+  std::uint64_t offer = 0, captureEpoch = 0, pressSequence = 0, sequence = 0;
+  std::int32_t x = 0, y = 0;
+  bool operator==(const LocalWindowMoveProgress &) const = default;
+  bool valid() const
+  {
+    return offer && offer <= ((std::uint64_t{1} << 53) - 1) && captureEpoch && pressSequence &&
+           sequence > pressSequence;
+  }
+};
 class LocalWindowMoveGate final
 {
 public:
@@ -60,6 +73,7 @@ public:
       if (m_active || value.offer <= m_last)
         return false;
       m_last = value.offer;
+      m_progress = 0;
     } else if (
         !m_active || !value.sameMove(*m_active) || value.sequence < m_active->sequence ||
         (value.sequence == m_active->sequence && value.phase != LocalWindowMove::Phase::Cancel)
@@ -71,8 +85,16 @@ public:
     return true;
   }
 
+  bool progress(const LocalWindowMoveProgress &value)
+  {
+    if (!m_active || m_active->offer != value.offer || !value.valid() || value.sequence <= m_progress)
+      return false;
+    m_progress = value.sequence;
+    return true;
+  }
+
 private:
-  std::uint64_t m_last = 0;
+  std::uint64_t m_last = 0, m_progress = 0;
   std::optional<LocalWindowMove> m_active;
 };
 } // namespace deskflow::windowshare

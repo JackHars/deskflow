@@ -9,6 +9,7 @@
 #include "LifecycleDiagnostics.h"
 #include "LocalInputMapping.h"
 #include "LocalWindowDrag.h"
+#include "LocalWindowMove.h"
 #include "NativeApplicationStartup.h"
 #include "WindowDragDiagnostics.h"
 #if defined(__APPLE__) && !defined(WINDOWSHARE_BRIDGE_TEST)
@@ -22,6 +23,7 @@
 #include "Viewer.h"
 #include "WindowDragPreviewController.h"
 #include "WindowDragPreviewProtocol.h"
+#include "WindowDragSplit.h"
 #include "WindowDragWatcher.h"
 #ifdef WINDOWSHARE_VIEWPORT_ENDPOINT
 #include "ViewerViewportEndpoint.h"
@@ -242,6 +244,9 @@ public:
         send(MessageType::Catalog, {{"refresh", true}});
     });
     connect(restore, &QPushButton::clicked, this, [this] { returnAll(); });
+    m_blankTimeout.setSingleShot(true);
+    m_blankTimeout.setTimerType(Qt::PreciseTimer);
+    connect(&m_blankTimeout, &QTimer::timeout, this, [this] { m_blankSurface.reset(); });
     m_keyframeRetry.setInterval(25);
     connect(&m_keyframeRetry, &QTimer::timeout, this, [this] { retryKeyframe(); });
     m_reconnectTimer.setSingleShot(true);
@@ -271,6 +276,15 @@ public:
         status(error);
         send(MessageType::Error, {{"message", error.left(2048)}});
       };
+      m_native->onTopApproach = [this] {
+        if (!m_surfaceCapable || m_shuttingDown || !m_established || m_hostDrag || m_returnDrag ||
+            !m_hostSessions.empty() || qEnvironmentVariableIntValue("DESKFLOW_WINDOWSHARE_LOCAL_DRAG_PATCH") != 1 ||
+            !authenticatedPeerObservation())
+          return;
+        // No window identifier, dimensions, coordinates, title or pixels.
+        if (send(MessageType::WindowDrag, {{"kind", "prepare-surface"}}))
+          windowDragDiagnostic("drag.surface", "requested", "Requested one passive presentation surface");
+      };
       m_native->onCatalog = [this](const QVector<Candidate> &windows) {
         if (m_shuttingDown)
           return;
@@ -299,7 +313,33 @@ public:
         if (metadata.value("windowDrag").toDouble(0) > 0)
           m_dragAnchors[session] =
               QPointF(metadata.value("dragAnchorX").toDouble(-1), metadata.value("dragAnchorY").toDouble(-1));
-        if (!send(MessageType::Opened, windowMetadataForWire(metadata), session, epoch))
+        if (auto it = m_crossings.find(session);
+            it != m_crossings.end() && it->second.geometry != integer(metadata, "geometry")) {
+          // A successful move to the holding display increments geometry
+          // once. Retain only the configured screens, never a prior frame,
+          // native grab, paint receipt or input permission.
+          if (m_hostDrag && m_hostDrag->owner == Owner{session, epoch} && m_hostDrag->dropAccepted &&
+              metadata.value("phase") == QJsonValue("remote") &&
+              metadata.value("windowDrag").toDouble() == double(m_hostDrag->binding.drag) &&
+              integer(metadata, "geometry") == it->second.geometry + 1)
+            it->second.geometry = integer(metadata, "geometry");
+          else
+            m_crossings.erase(it);
+          if (m_approach && m_approach->owner.session == session)
+            clearReturnApproach();
+        }
+        auto wire = windowMetadataForWire(metadata);
+        if (m_splitBegin && metadata.value("windowDrag").toDouble() == double(m_splitBegin->drag) &&
+            metadata.contains("macFrame") && metadata.contains("macButtonAtlas")) {
+          const auto &from = m_splitBegin->source, &to = m_splitBegin->destination;
+          m_crossings[session] = {
+              {from.x, from.y, from.width, from.height},
+              {to.x, to.y, to.width, to.height},
+              integer(metadata, "geometry")
+          };
+          wire.insert("splitDrag", true);
+        }
+        if (!send(MessageType::Opened, wire, session, epoch))
           QTimer::singleShot(0, this, [this, session] {
             if (!m_shuttingDown)
               m_native->restore(session);
@@ -313,6 +353,9 @@ public:
               return;
             if (m_returnDrag && m_returnDrag->owner == Owner{session, epoch} && m_returnDrag->preview)
               m_returnDrag->preview->receiveFrame(frame, geometry);
+            else if (m_approach && m_approach->owner == Owner{session, epoch} && m_approach->preview &&
+                     m_approach->geometry == geometry)
+              m_approach->preview->receiveFrame(frame, geometry);
             if (!alive || m_shuttingDown || !m_channel || !m_established)
               return;
             // Once an access unit is dropped, no dependent frame may pass until
@@ -356,6 +399,9 @@ public:
         m_pendingKeyframes.erase(session);
         m_hostGeometries.erase(session);
         m_hostMetadata.erase(session);
+        m_crossings.erase(session);
+        if (m_approach && m_approach->owner.session == session)
+          clearReturnApproach();
         m_nativeMoves.erase(session);
         if (m_returnDrag && m_returnDrag->owner.session == session && !m_returnDrag->committing) {
           const auto binding = m_returnDrag->binding;
@@ -407,8 +453,19 @@ public:
   }
   void observeWindowPointer(const LocalWindowPointer &pointer)
   {
-    if (m_native && !m_shuttingDown)
-      m_native->observeWindowPointer(pointer);
+    m_remoteDown.reset();
+    clearReturnApproach();
+    if (m_native && !m_shuttingDown) {
+      if (m_splitCapable && validLocalWindowPointer(pointer) && pointer.kind == LocalWindowPointer::Kind::Down &&
+          pointer.clicks == 1 && !pointer.window) {
+        m_remoteDown = pointer;
+        m_remoteDownDeadline = QDeadlineTimer(30000);
+      }
+      const bool split = m_splitCapable && m_windowDragMotionCapable && !m_hostDrag && !m_returnDrag &&
+                         pointer.kind == LocalWindowPointer::Kind::Down && pointer.window &&
+                         authenticatedPeerObservation();
+      m_native->observeWindowPointer(pointer, split);
+    }
   }
   bool prepareWindowDrag(const WindowDragBinding &binding)
   {
@@ -425,7 +482,16 @@ public:
     if (!m_native || !m_windowDragMotionCapable || !peer || peer->ticket().incarnation() != binding.connection ||
         m_hostDrag)
       return false;
+    // A peer capability alone cannot enable the local overlay. Only the
+    // host's opt-in and a verified native drag across the top may do so.
+    const QPointer<Bridge> alive(this);
+    if (m_splitCapable && command.side == WindowDragEdgeSide::Top &&
+        qEnvironmentVariableIntValue("DESKFLOW_WINDOWSHARE_LOCAL_DRAG_PATCH") == 1)
+      m_splitBegin = command;
     const auto owner = m_native->prepareWindowDrag(binding);
+    if (!alive)
+      return false;
+    m_splitBegin.reset();
     if (!owner)
       return false;
     if (!m_dragAnchors.contains(owner->session) || !m_hostGeometries.contains(owner->session)) {
@@ -433,10 +499,29 @@ public:
       return false;
     }
     m_hostDrag = HostDrag{binding, *owner, {}, {}, {}, false};
+    m_hostDrag->entryX = command.destinationX;
+    if (m_crossings.contains(owner->session)) {
+      const bool prepared = m_native->prepareDragSlice(binding);
+      if (!alive || !m_hostDrag || m_hostDrag->binding != binding)
+        return false;
+      windowDragDiagnostic("drag.slice", prepared ? "prepared" : "unavailable", "Checked the local overlay");
+    }
     moveWindowDrag(binding, command);
     return m_hostDrag.has_value();
   }
   std::function<void(const WindowDragBinding &, const WindowDragPreviewReply &)> onWindowDragPreview;
+  std::optional<std::int32_t> earlyTopWindowGripY(const WindowDragBinding &binding) const
+  {
+#if defined(__APPLE__) && !defined(WINDOWSHARE_BRIDGE_TEST)
+    const auto peer = authenticatedPeerObservation();
+    if (!m_shuttingDown && m_native && m_splitCapable && m_windowDragMotionCapable && !m_hostDrag && !m_returnDrag &&
+        peer && peer->ticket().incarnation() == binding.connection)
+      return m_native->earlyTopWindowGripY(binding);
+#else
+    Q_UNUSED(binding);
+#endif
+    return {};
+  }
   std::optional<std::int32_t> topWindowGripY(const WindowDragBinding &binding) const
   {
     if (!m_native || !m_hostDrag || m_hostDrag->binding != binding || m_hostDrag->release)
@@ -457,6 +542,16 @@ public:
         return false;
       m_returnDrag->command = command;
       m_returnDrag->drop = true;
+      if (m_returnDrag->menu && m_returnDrag->preview) {
+        // End the passive projection. Even an immediate release in the
+        // menu strip must repaint the legal work-area position before use.
+        const auto preview = m_returnDrag->preview;
+        const auto anchor = m_returnDrag->anchor;
+        m_returnDrag->pendingMove = true;
+        m_returnDrag->beforePaint = preview->framePaintSerial();
+        preview->setDragSlice(0, QPointF(anchor.x, anchor.y), false);
+        preview->update();
+      }
       windowDragDiagnostic("drag.return-drop", "requested", "Matched the release to the native move end");
       return true;
     }
@@ -475,6 +570,26 @@ public:
     if (m_hostDrag && m_hostDrag->binding == binding)
       m_hostDrag.reset();
   }
+  void presentTopProgress()
+  {
+    if (!m_hostDrag || !m_hostDrag->frameReady || !m_hostDrag->progress || m_hostDrag->gripRetained ||
+        m_hostDrag->release || !m_native || !m_crossings.contains(m_hostDrag->owner.session))
+      return;
+    const auto session = m_hostDrag->owner.session;
+    const auto meta = m_hostMetadata.find(session);
+    if (meta == m_hostMetadata.end() || integer(meta->second, "geometry") != m_hostDrag->command.geometry)
+      return;
+    const auto height = int(integer(meta->second, "height", 16384));
+    if (height <= 0)
+      return;
+    const auto &command = m_hostDrag->command;
+    const auto visible =
+        std::clamp(1. - (double(m_hostDrag->progress) + 1 + qRound(command.anchorY * height)) / height, 0., 1.);
+    // A decoded frame may reveal the two passive slices. Only the later
+    // exact placement response can retain the grip or authorize a drop.
+    const auto binding = m_hostDrag->binding;
+    m_native->showDragSlice(binding, visible, false);
+  }
   void moveWindowDrag(const WindowDragBinding &binding, const LocalWindowDrag &command)
   {
     if (binding.direction == WindowDragDirection::Return) {
@@ -485,11 +600,66 @@ public:
         m_returnDrag->pendingMove |= command.destinationX != m_returnDrag->command.destinationX ||
                                      command.destinationY != m_returnDrag->command.destinationY;
         m_returnDrag->command = command;
+        const auto &drag = *m_returnDrag;
+        if (drag.acknowledged && drag.preview && m_crossings.contains(drag.owner.session)) {
+          // Only move the passive preview here. The native frame and paint
+          // witnesses are still mandatory at admission and on the real drop.
+          const auto &screen = m_crossings.at(drag.owner.session).mac;
+          const int width = qRound(drag.frame.width), height = qRound(drag.frame.height);
+          if (width <= screen.width() && height <= screen.height() && drag.top >= screen.top() &&
+              drag.top <= screen.bottom() + 1 - height && screen.contains(command.destinationX, command.destinationY)) {
+            const QPoint point(
+                std::clamp(
+                    command.destinationX - qRound(drag.anchor.x * width), screen.left(), screen.right() + 1 - width
+                ),
+                std::clamp(
+                    command.destinationY - qRound(drag.anchor.y * height), drag.top, screen.bottom() + 1 - height
+                )
+            );
+            const auto preview = drag.preview;
+            if (drag.menu) {
+              const auto projection = WindowDragSplit::fromTop(command.destinationY, drag.top, height, drag.anchor.y);
+              preview->setDragSlice(projection.offset, QPointF(drag.anchor.x, drag.anchor.y), false);
+            }
+            const QPointer<Bridge> alive(this);
+            if (point != preview->pos())
+              preview->move(point);
+            if (!alive || !m_returnDrag || m_returnDrag->binding != binding)
+              return;
+          }
+          if (m_returnDrag->coverRefresh.hasExpired()) {
+            m_returnDrag->coverRefresh = QDeadlineTimer(75);
+            coverReturnGrab(m_returnDrag->owner, m_returnDrag->native, true);
+          }
+        }
       }
       return;
     }
     if (!m_hostDrag || m_hostDrag->binding != binding || !m_windowDragMotionCapable)
       return;
+    if (command.kind == LocalWindowDrag::Kind::Progress) {
+      const auto &initial = m_hostDrag->command;
+      const auto distance = std::int64_t(initial.y) - command.destinationY;
+      if (m_hostDrag->release || m_hostDrag->gripRetained || !m_splitCapable ||
+          !m_crossings.contains(m_hostDrag->owner.session) || command.sequence <= initial.sequence ||
+          distance <= m_hostDrag->progress || distance > INT32_MAX)
+        return;
+      const auto owner = m_hostDrag->owner;
+      m_hostDrag->progress = int(distance);
+      const QPointer<Bridge> alive(this);
+      const bool sent = send(
+          MessageType::WindowDrag,
+          {{"kind", "split-progress"},
+           {"drag", number(binding.drag)},
+           {"geometry", number(initial.geometry)},
+           {"sequence", number(command.sequence)},
+           {"distance", int(distance)}},
+          owner.session, owner.epoch
+      );
+      if (alive && sent && m_hostDrag && m_hostDrag->binding == binding)
+        presentTopProgress();
+      return;
+    }
     // A local held command after the first matched paint authorizes one
     // grip adjustment. A remote packet never supplies a Mac cursor point.
     if (!m_hostDrag->gripRetained && m_hostDrag->painted && command.side == WindowDragEdgeSide::Top &&
@@ -520,6 +690,18 @@ public:
         anchor->second.y()
     };
     m_hostDrag->command = move;
+    if (m_hostDrag->gripRetained && m_hostDrag->painted && m_crossings.contains(owner.session)) {
+      const auto &crossing = m_crossings.at(owner.session);
+      auto moving = m_hostDrag->painted->frame;
+      moving.moveTop(move.y - qRound(move.anchorY * moving.height()));
+      const bool drop = move.kind == WindowDragPreviewCommand::Kind::Drop;
+      const auto visible = drop ? 0. : WindowDragSplit::overflow(moving, crossing.ubuntu);
+      const QPointer<Bridge> alive(this);
+      const auto lateral = WindowDragSplit::lateral(m_hostDrag->entryX, move.x, moving.width());
+      m_native->showDragSlice(binding, visible, drop, lateral);
+      if (!alive || !m_hostDrag || m_hostDrag->binding != binding)
+        return;
+    }
     if (!send(MessageType::WindowDrag, windowDragPreviewJson(move), owner.session, owner.epoch))
       cancelWindowDrag(binding);
   }
@@ -538,6 +720,208 @@ public:
     if (m_native)
       m_native->cancelWindowDrag(binding);
   }
+  Viewer *makeReturnPreview(Owner owner, QJsonObject description, std::uint64_t drag)
+  {
+    // This metadata is local. The initial split flag was added only to
+    // the outbound wire copy. Apply the same small-frame decoder choice
+    // here so a fast return does not wait for a cold GPU device.
+    const auto split = m_crossings.find(owner.session);
+    if (m_splitCapable && split != m_crossings.end() && split->second.geometry == integer(description, "geometry"))
+      description.insert("splitDrag", true);
+    description.insert("phase", "preparing");
+    description.insert("windowDrag", number(drag));
+    auto *preview = new Viewer(owner.session, owner.epoch, description);
+    preview->setWindowFlags(
+        Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput
+    );
+    preview->setAttribute(Qt::WA_ShowWithoutActivating);
+#ifdef Q_OS_MACOS
+    // The source application remains active while the companion paints.
+    // A normal Cocoa tool panel hides itself when its app is in the background.
+    preview->setAttribute(Qt::WA_MacAlwaysShowToolWindow);
+#endif
+    preview->setAttribute(Qt::WA_DeleteOnClose);
+    preview->onSend = [](MessageType type, const QJsonObject &object, std::uint64_t, std::uint64_t) {
+      return type == MessageType::Ready ||
+             (type == MessageType::Input && object.value("kind") == QJsonValue("visibility"));
+    };
+    return preview;
+  }
+  static void closeReturnPreview(QPointer<Viewer> preview)
+  {
+    if (!preview)
+      return;
+    preview->onSend = {};
+    preview->onError = {};
+    preview->disconnected();
+    if (preview)
+      preview->close();
+  }
+  void clearReturnApproach()
+  {
+    if (const auto previous = std::exchange(m_approach, {})) {
+      const auto move = m_nativeMoves.find(previous->owner.session);
+      if (previous->offset && move != m_nativeMoves.end() && previous->grab == move->second.native.grab &&
+          previous->surface == move->second.surface && previous->geometry == move->second.geometry)
+        coverReturnGrab(previous->owner, move->second, false);
+      closeReturnPreview(previous->preview);
+    }
+  }
+  void returnProgress(const LocalWindowMove &move, const LocalWindowMoveProgress &progress)
+  {
+    if (!m_approach || m_hostDrag || m_returnDrag || !m_remoteDown || m_remoteDownDeadline.hasExpired() ||
+        !m_splitCapable || !m_established || m_shuttingDown || !m_approach->preview ||
+        !m_approach->preview->firstFramePainted() || !m_crossings.contains(move.session) ||
+        m_crossings.at(move.session).geometry != move.geometry || move.offer != progress.offer ||
+        m_approach->owner != Owner{move.session, move.epoch} || m_approach->geometry != move.geometry ||
+        m_approach->grab != move.grab || *m_remoteDown != m_approach->press ||
+        m_remoteDown->captureEpoch != progress.captureEpoch || m_remoteDown->sequence != progress.pressSequence ||
+        progress.sequence <= m_approach->sample)
+      return;
+    const auto peer = authenticatedPeerObservation();
+    const auto current = m_nativeMoves.find(move.session);
+    if (!peer || peer->ticket().incarnation() != m_approach->connection || peer->ticket().fingerprint() != move.peer ||
+        current == m_nativeMoves.end() || current->second.surface != m_approach->surface ||
+        current->second.native.sequence != move.sequence || current->second.native.grab != move.grab ||
+        current->second.geometry != move.geometry)
+      return;
+    const auto &screen = m_crossings.at(move.session).ubuntu;
+    auto &approach = *m_approach;
+    const auto &frame = current->second.native.frame;
+    const QPoint point(progress.x, progress.y);
+    const auto offset = WindowDragSplit::returnOffset(frame, screen, {approach.anchor.x, approach.anchor.y}, point);
+    if (!offset && !approach.offset)
+      return;
+    if (offset && !approach.offset)
+      windowDragDiagnostic("drag.approach", "clamped", "Following the held pointer at the work area limit");
+    approach.sample = progress.sequence;
+    approach.routed = offset ? std::optional(point) : std::nullopt;
+    approach.offset = offset;
+    const auto owner = approach.owner;
+    const auto observation = current->second;
+    const auto preview = approach.preview;
+    preview->setDragSlice(WindowDragSplit::overflow(frame, screen) + offset - 1, {}, false);
+    // Expire the local complement alongside the Ubuntu presentation if
+    // the pointer stops. A newer sample or a real crossing supersedes it.
+    if (offset)
+      QTimer::singleShot(350, this, [this, preview, owner, sequence = progress.sequence] {
+        if (!m_approach || !preview || m_approach->preview != preview || m_approach->sample != sequence ||
+            !m_crossings.contains(owner.session) || !m_nativeMoves.contains(owner.session))
+          return;
+        m_approach->offset = 0;
+        m_approach->routed.reset();
+        const auto &rect = m_nativeMoves.at(owner.session).native.frame;
+        preview->setDragSlice(WindowDragSplit::overflow(rect, m_crossings.at(owner.session).ubuntu) - 1, {}, false);
+      });
+    coverReturnGrab(owner, observation, offset > 0, offset);
+  }
+  // The lower part of a window reaches the shared edge before its title
+  // bar. Reuse the live source and a passive decoder for this one grab.
+  // No input, suppression, native relocation or drop is authorized here.
+  void showReturnApproach(Owner owner, const WindowDragMove &move)
+  {
+    using Phase = GnomeWindowDragEvent::Phase;
+    if (m_returnDrag || m_hostDrag || !m_native || !m_splitCapable || m_shuttingDown)
+      return;
+    const auto &event = move.native;
+    const auto crossing = m_crossings.find(owner.session);
+    const auto metadata = m_hostMetadata.find(owner.session);
+    const auto peer = authenticatedPeerObservation();
+    if (!peer || !m_remoteDown || m_remoteDownDeadline.hasExpired() || crossing == m_crossings.end() ||
+        crossing->second.geometry != move.geometry || metadata == m_hostMetadata.end() ||
+        metadata->second.value("phase") != QJsonValue("remote") || event.phase == Phase::Cancel ||
+        event.phase == Phase::End) {
+      if (m_approach && m_approach->owner == owner)
+        clearReturnApproach();
+      return;
+    }
+    const auto screens = crossing->second;
+    const auto mappedX = WindowDragSplit::across(event.x, screens.ubuntu, screens.mac);
+    if (!mappedX)
+      return clearReturnApproach();
+    const auto drag = integer(metadata->second, "windowDrag");
+    const auto frame = event.frame;
+    const auto connection = peer->ticket().incarnation();
+    if (m_approach && (m_approach->owner != owner || m_approach->grab != event.grab ||
+                       m_approach->surface != move.surface || m_approach->connection != connection))
+      clearReturnApproach();
+    if (!m_approach) {
+      if (!frame.contains(event.x, event.y) || !drag)
+        return;
+      const auto anchor =
+          Point{double(event.x - frame.left()) / frame.width(), double(event.y - frame.top()) / frame.height()};
+      const auto press = *m_remoteDown;
+      const auto description = metadata->second;
+      const QPointer<Bridge> alive(this);
+      const auto bounds =
+          m_native->windowReturnFrame(owner, move.geometry, {double(*mappedX), double(screens.mac.top())}, anchor);
+      if (!alive || m_shuttingDown || m_approach || m_returnDrag || !bounds || !m_remoteDown ||
+          *m_remoteDown != press || !m_hostSessions.contains(owner.session) ||
+          m_hostSessions.at(owner.session) != owner.epoch)
+        return;
+      const auto latest = m_nativeMoves.find(owner.session);
+      if (latest == m_nativeMoves.end() || latest->second.native.grab != event.grab ||
+          latest->second.native.sequence != event.sequence || latest->second.surface != move.surface)
+        return;
+      const QPointer<Viewer> preview = makeReturnPreview(owner, description, drag);
+      if (!preview->canSliceDrag())
+        return closeReturnPreview(preview);
+      m_approach =
+          ReturnApproach{owner, connection, event.grab, move.surface, move.geometry, press, anchor, *bounds, preview};
+#if defined(__APPLE__) && !defined(WINDOWSHARE_BRIDGE_TEST)
+      NativeHost::maskReturnCursor(preview);
+      const auto menu = NativeHost::allowReturnMenuStrip(preview->winId(), *bounds, screens.mac.top());
+      if (!alive || !m_approach || m_approach->preview != preview || !preview)
+        return;
+      m_approach->menu = menu;
+      m_approach->bounds.y -= menu;
+#endif
+      preview->onError = [this, preview](const QString &) {
+        if (m_approach && m_approach->preview == preview)
+          clearReturnApproach();
+      };
+      preview->setDragSlice(-1, {}, false);
+      preview->resize(qRound(bounds->width), qRound(bounds->height));
+      preview->move(qRound(bounds->x), qRound(m_approach->bounds.y));
+      preview->show();
+      if (!alive || !m_approach || m_approach->preview != preview || !preview)
+        return;
+      // Independent upper bound in case the native end and peer both vanish.
+      QTimer::singleShot(30000, this, [this, preview] {
+        if (m_approach && m_approach->preview == preview)
+          clearReturnApproach();
+      });
+      m_native->requestKeyframe(owner.session, owner.epoch);
+      if (!alive || !m_approach || m_approach->preview != preview || !preview)
+        return;
+      windowDragDiagnostic("drag.approach", "started", "Preparing the held window at the shared edge");
+    }
+    auto preview = m_approach->preview;
+    if (!preview)
+      return clearReturnApproach();
+    const auto visible = WindowDragSplit::overflow(frame, screens.ubuntu);
+    const auto &bounds = m_approach->bounds;
+    const int right = screens.mac.right() + 1 - qRound(bounds.width);
+    if (right < screens.mac.left())
+      return clearReturnApproach();
+    const int x = std::clamp(*mappedX - qRound(m_approach->anchor.x * bounds.width), screens.mac.left(), right);
+    const auto offset = m_approach->routed ? WindowDragSplit::returnOffset(
+                                                 frame, screens.ubuntu, {m_approach->anchor.x, m_approach->anchor.y},
+                                                 *m_approach->routed
+                                             )
+                                           : 0.;
+    const bool changed = m_approach->offset != offset;
+    m_approach->offset = offset;
+    if (!offset)
+      m_approach->routed.reset();
+    const QPointer<Bridge> active(this);
+    preview->setDragSlice(visible + offset - 1, {}, false);
+    if (x != preview->x())
+      preview->move(x, qRound(bounds.y));
+    if (changed && active && m_approach && m_approach->preview == preview)
+      coverReturnGrab(owner, move, offset > 0, offset);
+  }
+
   bool prepareWindowReturn(const WindowDragBinding &binding, const LocalWindowDrag &command)
   {
     const QPointer<Bridge> alive(this);
@@ -555,37 +939,87 @@ public:
            observation.native.phase != GnomeWindowDragEvent::Phase::Motion))
         continue;
       const auto &frame = observation.native.frame;
-      const Point anchor{
-          std::clamp(double(observation.native.x - frame.x()) / frame.width(), 0., 1.),
-          std::clamp(double(observation.native.y - frame.y()) / frame.height(), 0., 1.)
-      };
       const Owner owner{session, m_hostSessions.at(session)};
+      const auto reusable = [&] {
+        return m_approach && m_approach->preview && m_approach->owner == owner &&
+               m_approach->connection == binding.connection && m_approach->grab == observation.native.grab &&
+               m_approach->surface == observation.surface && m_approach->geometry == observation.geometry &&
+               m_approach->press.captureEpoch == binding.captureEpoch &&
+               m_approach->press.sequence == binding.pressSequence &&
+               m_approach->press.sourceTime == binding.pressTime &&
+               m_approach->press.eventNumber == binding.eventNumber;
+      };
+      const bool warm = reusable();
+      const Point anchor = warm ? m_approach->anchor
+                                : Point{
+                                      std::clamp((double(observation.native.x) - frame.x()) / frame.width(), 0., 1.),
+                                      std::clamp((double(observation.native.y) - frame.y()) / frame.height(), 0., 1.)
+                                  };
       auto description = metadata->second;
-      const auto rectangle = m_native->windowReturnFrame(
-          owner, observation.geometry, {double(command.destinationX), double(command.destinationY)}, anchor
-      );
+      // This surface is already showing the bottom of this exact
+      // window. Keep it in place while one fresh, asynchronous source
+      // observation runs alongside its first edge paint. This estimate
+      // can never acknowledge a drag or select a destination.
+      const bool promoting = warm && m_approach->preview->firstFramePainted() && m_approach->preview->isVisible() &&
+                             m_crossings.contains(owner.session) &&
+                             m_crossings.at(owner.session).mac.contains(command.destinationX, command.destinationY) &&
+                             command.destinationY <=
+                                 m_approach->bounds.y + m_approach->menu + qRound(anchor.y * m_approach->bounds.height);
+      std::optional<Rect> rectangle;
+      if (promoting) {
+        rectangle = m_approach->bounds;
+        rectangle->x = m_approach->preview->x();
+        rectangle->y += m_approach->menu;
+      } else {
+        rectangle = m_native->windowReturnFrame(
+            owner, observation.geometry, {double(command.destinationX), double(command.destinationY)}, anchor
+        );
+      }
       if (!alive || m_shuttingDown || !rectangle || m_returnDrag || !m_hostSessions.contains(owner.session) ||
           m_hostSessions.at(owner.session) != owner.epoch)
         return false;
-      description.insert("phase", "preparing");
-      description.insert("windowDrag", number(binding.drag));
-      const QPointer<Viewer> preview = new Viewer(owner.session, owner.epoch, description);
-      preview->setWindowFlags(
-          Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput
-      );
-      preview->setAttribute(Qt::WA_ShowWithoutActivating);
-#ifdef Q_OS_MACOS
-      // The source application remains active while the companion paints.
-      // A normal Cocoa tool panel hides itself when its app is in the background.
-      preview->setAttribute(Qt::WA_MacAlwaysShowToolWindow);
+      if (warm && !reusable())
+        return false;
+      QPointer<Viewer> preview;
+      if (warm) {
+        preview = m_approach->preview;
+        m_approach.reset();
+      } else {
+        clearReturnApproach();
+        preview = makeReturnPreview(owner, description, binding.drag);
+      }
+      if (!alive || !preview)
+        return false;
+      const bool split = m_crossings.contains(owner.session) && preview->canSliceDrag();
+#if defined(__APPLE__) && !defined(WINDOWSHARE_BRIDGE_TEST)
+      if (split && !warm)
+        NativeHost::maskReturnCursor(preview);
 #endif
-      preview->setAttribute(Qt::WA_DeleteOnClose);
-      preview->onSend = [](MessageType type, const QJsonObject &object, std::uint64_t, std::uint64_t) {
-        return type == MessageType::Ready ||
-               (type == MessageType::Input && object.value("kind") == QJsonValue("visibility"));
-      };
+      int menu = 0;
+#if defined(__APPLE__) && !defined(WINDOWSHARE_BRIDGE_TEST)
+      if (split)
+        menu = NativeHost::allowReturnMenuStrip(preview->winId(), *rectangle, m_crossings.at(owner.session).mac.top());
+      if (!alive || !preview)
+        return false;
+#endif
+      const int top = qRound(rectangle->y) - menu;
+      if (split) {
+        const auto projection =
+            WindowDragSplit::fromTop(command.destinationY, top, qRound(rectangle->height), anchor.y);
+        if (menu)
+          rectangle->y = projection.origin;
+        preview->setDragSlice(menu ? projection.offset : 0, QPointF(anchor.x, anchor.y));
+      }
+      windowDragDiagnostic(
+          "drag.return-source", warm ? "warm" : "cold", "Selected the bound return surface", {{"concurrent", promoting}}
+      );
       preview->onError = [this, binding](const QString &) { failWindowReturn(binding); };
       m_returnDrag = ReturnDrag{binding, owner, observation, command, anchor, *rectangle, preview};
+      m_returnDrag->beforePaint = preview->framePaintSerial();
+      m_returnDrag->top = top;
+      m_returnDrag->menu = menu;
+      m_returnDrag->promoting = promoting;
+      m_returnDrag->pendingMove = promoting; // Correct a lateral difference and require another fresh paint.
       connect(preview, &QObject::destroyed, this, [this, binding] {
         // QWidget emits destroyed after Viewer members are gone, before the
         // QObject base clears QPointer. Never call back into that partial object.
@@ -596,7 +1030,8 @@ public:
       });
       auto *poll = new QTimer(preview);
       connect(poll, &QTimer::timeout, this, [this, binding] { pollWindowReturn(binding); });
-      poll->start(25);
+      poll->setTimerType(Qt::PreciseTimer);
+      poll->start(16);
       preview->resize(qRound(rectangle->width), qRound(rectangle->height));
       if (!alive || !preview || !m_returnDrag || m_returnDrag->binding != binding)
         return false;
@@ -606,22 +1041,41 @@ public:
       preview->show();
       if (!alive || !preview || !m_returnDrag || m_returnDrag->binding != binding)
         return false;
-      m_native->requestKeyframe(owner.session, owner.epoch);
+      preview->update();
+      if (warm && preview->firstFramePainted())
+        coverReturnGrab(owner, observation, true);
+      if (!alive || !preview || !m_returnDrag || m_returnDrag->binding != binding)
+        return false;
+      if (promoting)
+        QTimer::singleShot(0, this, [this, binding] { pollWindowReturn(binding); });
+      else if (!warm || !preview->firstFramePainted())
+        m_native->requestKeyframe(owner.session, owner.epoch);
       return alive && m_returnDrag && m_returnDrag->binding == binding;
     }
     return false;
+  }
+  void coverReturnGrab(Owner owner, const WindowDragMove &move, bool covered, double offset = 1)
+  {
+    if (m_splitCapable && m_crossings.contains(owner.session) && m_established && !m_shuttingDown)
+      send(
+          MessageType::WindowDrag,
+          {{"kind", "return-cover"},
+           {"grab", number(move.native.grab)},
+           {"surface", number(move.surface)},
+           {"geometry", number(move.geometry)},
+           {"covered", covered},
+           {"offset", covered ? offset : 0}},
+          owner.session, owner.epoch
+      );
   }
   void cancelWindowReturn(const WindowDragBinding &binding)
   {
     if (!m_returnDrag || m_returnDrag->binding != binding)
       return;
     const auto old = std::exchange(m_returnDrag, {});
-    if (old->preview) {
-      old->preview->onSend = {};
-      old->preview->onError = {};
-      old->preview->disconnected();
-      old->preview->close();
-    }
+    closeReturnPreview(old->preview);
+    if (!old->committing)
+      coverReturnGrab(old->owner, old->native, false);
   }
   void failWindowReturn(const WindowDragBinding &binding)
   {
@@ -652,22 +1106,64 @@ public:
         current->second.surface != drag.native.surface || current->second.native.grab != drag.native.native.grab ||
         current->second.native.phase == GnomeWindowDragEvent::Phase::Cancel)
       return failWindowReturn(binding);
+    // The high-frequency visual path never establishes readiness. Recheck
+    // ownership periodically while moving and immediately for a release.
+    if ((drag.promoting || drag.acknowledged) && !drag.drop && m_crossings.contains(drag.owner.session)) {
+      if (drag.inspecting || (drag.acknowledged && !drag.inspectAfter.hasExpired()))
+        return;
+      if (drag.acknowledged)
+        m_returnDrag->inspectAfter = QDeadlineTimer(95);
+      m_returnDrag->inspecting = true;
+      const auto command = drag.command;
+      // Let AppKit keep moving the already witnessed surface while the
+      // source answers. A late answer cannot move a newer drag, acknowledge
+      // a different command, or stand in for the fresh release inspection.
+      const auto started = m_native->inspectWindowReturn(
+          drag.owner, drag.native.geometry, {double(command.destinationX), double(command.destinationY)}, drag.anchor,
+          [this, alive, binding, command, sequence = current->second.native.sequence](std::optional<Rect> frame) {
+            if (!alive || !m_returnDrag || m_returnDrag->binding != binding || m_returnDrag->drop)
+              return;
+            m_returnDrag->inspecting = false;
+            if (!frame)
+              return failWindowReturn(binding);
+            if (m_returnDrag->command == command)
+              applyWindowReturn(binding, sequence, frame);
+          }
+      );
+      if (!started && alive)
+        failWindowReturn(binding);
+      return;
+    }
     const auto nativeSequence = current->second.native.sequence;
-    const bool nativeReleased =
-        current->second.native.phase == GnomeWindowDragEvent::Phase::End && current->second.native.buttonReleased;
     const auto frame = m_native->windowReturnFrame(
         drag.owner, drag.native.geometry, {double(drag.command.destinationX), double(drag.command.destinationY)},
         drag.anchor
     );
     if (!alive || !m_returnDrag || m_returnDrag->binding != binding || m_returnDrag->command != drag.command)
       return;
+    applyWindowReturn(binding, nativeSequence, frame);
+  }
+  void applyWindowReturn(const WindowDragBinding &binding, std::uint64_t nativeSequence, std::optional<Rect> frame)
+  {
+    const QPointer<Bridge> alive(this);
+    const auto drag = *m_returnDrag;
+    if (frame && drag.menu && !drag.drop && qRound(frame->y) == drag.top + drag.menu)
+      frame->y =
+          WindowDragSplit::fromTop(drag.command.destinationY, drag.top, qRound(frame->height), drag.anchor.y).origin;
+    const auto peer = authenticatedPeerObservation();
     const auto latest = m_nativeMoves.find(drag.owner.session);
-    if (latest == m_nativeMoves.end() || latest->second.native.sequence != nativeSequence)
-      return;
-    if (!frame || !drag.preview)
+    if (!peer || peer->ticket().incarnation() != binding.connection || !frame || !drag.preview ||
+        latest == m_nativeMoves.end() || latest->second.geometry != drag.native.geometry ||
+        latest->second.surface != drag.native.surface || latest->second.native.grab != drag.native.native.grab ||
+        latest->second.native.phase == GnomeWindowDragEvent::Phase::Cancel)
       return failWindowReturn(binding);
+    if (latest->second.native.sequence != nativeSequence)
+      return;
+    const bool nativeReleased =
+        latest->second.native.phase == GnomeWindowDragEvent::Phase::End && latest->second.native.buttonReleased;
     m_returnDrag->pendingMove = false;
-    if (!sameReturnFrame(*frame, drag.frame)) {
+    if (!sameReturnFrame(*frame, drag.frame) ||
+        (drag.pendingMove && drag.preview->pos() != QPoint(qRound(frame->x), qRound(frame->y)))) {
       if (!drag.pendingMove || frame->width != drag.frame.width || frame->height != drag.frame.height)
         return failWindowReturn(binding);
       m_returnDrag->beforePaint = drag.preview->framePaintSerial();
@@ -677,7 +1173,7 @@ public:
         drag.preview->update();
       return; // A drop still needs a new paint and the matching native frame.
     }
-    const bool painted = drag.preview->framePaintSerial() > drag.beforePaint;
+    const bool painted = drag.preview->framePaintSerial() > drag.beforePaint && drag.preview->dragSliceSettled();
     const bool placed = painted && NativeHost::windowReturnPreviewCurrent(drag.preview->internalWinId(), drag.frame);
     if (!placed) {
       if (!m_returnDrag->waitingReported && !drag.acknowledged && windowDragDiagnosticsEnabled()) {
@@ -710,6 +1206,7 @@ public:
       return;
     if (!drag.acknowledged)
       windowDragDiagnostic("drag.return-preview", "ready", "Mac preview is painted at the verified native frame");
+    m_returnDrag->promoting = false;
     m_returnDrag->acknowledged = drag.command.sequence;
     const WindowDragPreviewReply ready{
         {WindowDragPreviewCommand::Kind::Move, binding.drag, drag.command.sequence, drag.native.geometry,
@@ -1268,6 +1765,7 @@ public:
     // It must not call a controller whose members are being destroyed.
     if (m_native) {
       m_native->onError = {};
+      m_native->onTopApproach = {};
       m_native->onCatalog = {};
       m_native->onOpened = {};
       m_native->onFrame = {};
@@ -1289,6 +1787,7 @@ public:
       return;
     }
     m_shuttingDown = true;
+    clearReturnApproach();
     updateClipboard(false);
     m_established = false;
     m_negotiating = false;
@@ -1852,14 +2351,17 @@ private:
             {{"version", static_cast<int>(protocolVersion)},
              {"role", "viewer"},
              {"codec", "h264"},
-             {"capabilities", windowFamilyCapabilities(windowDragMoveCapabilities(
-                                  windowDragMotionCapabilities(
-                                      windowDragPreviewCapabilities(clipboardTextCapabilities(
-                                          keyboardRouteCapabilities(true, true, true), m_clipboardPolicy
-                                      )),
+             {"capabilities", windowFamilyCapabilities(windowDragSplitCapabilities(
+                                  windowDragMoveCapabilities(
+                                      windowDragMotionCapabilities(
+                                          windowDragPreviewCapabilities(clipboardTextCapabilities(
+                                              keyboardRouteCapabilities(true, true, true), m_clipboardPolicy
+                                          )),
+                                          nativeWindowDragAvailable()
+                                      ),
                                       nativeWindowDragAvailable()
                                   ),
-                                  nativeWindowDragAvailable()
+                                  nativeWindowDragAvailable(), true
                               ))}}
         );
       QTimer::singleShot(5000, channel, [this, channel, generation] {
@@ -1895,6 +2397,8 @@ private:
       if (m_established)
         m_initialWindow = 0;
       m_established = false;
+      clearReturnApproach();
+      m_remoteDown.reset();
       updateClipboard(false);
       m_negotiating = false;
       m_channel = nullptr;
@@ -1917,6 +2421,7 @@ private:
         m_hostSessions.clear();
         m_hostGeometries.clear();
         m_hostMetadata.clear();
+        m_crossings.clear();
         m_nativeMoves.clear();
         m_hostMoveGates.clear();
         m_mediaRecoveryRequests.clear();
@@ -1954,6 +2459,9 @@ private:
       m_windowDragCapable = peerSupportsWindowDragPreview(object);
       m_windowDragMotionCapable = m_windowDragCapable && peerSupportsWindowDragMotion(object);
       m_windowDragMoveCapable = m_windowDragMotionCapable && peerSupportsWindowDragMove(object);
+      m_splitCapable = m_windowDragMoveCapable && peerSupportsWindowDragSplit(object);
+      m_surfaceCapable =
+          m_splitCapable && peerSupportsDragSurface(object) && (m_hosting || nativeWindowDragAvailable());
       m_familyCapable = peerSupportsWindowFamily(object);
       if (m_hosting) {
         require(packet.type == MessageType::Hello && object["role"] == "viewer", "Expected viewer negotiation");
@@ -1964,26 +2472,30 @@ private:
                 {{"version", static_cast<int>(protocolVersion)},
                  {"role", "host"},
                  {"codec", "h264"},
-                 {"capabilities", windowFamilyCapabilities(
-                                      windowDragMoveCapabilities(
-                                          windowDragMotionCapabilities(
-                                              windowDragPreviewCapabilities(
-                                                  clipboardTextCapabilities(
-                                                      m_keyboardCapable ? keyboardRouteCapabilities(
-                                                                              m_inputCapable, m_mediaRecoveryCapable,
-                                                                              m_mappedInputCapable
-                                                                          )
-                                                                        : QJsonArray{},
-                                                      m_clipboardCapable
-                                                  ),
-                                                  m_windowDragCapable
-                                              ),
-                                              m_windowDragMotionCapable
-                                          ),
-                                          m_windowDragMoveCapable
+                 {"capabilities",
+                  windowFamilyCapabilities(
+                      windowDragSplitCapabilities(
+                          windowDragMoveCapabilities(
+                              windowDragMotionCapabilities(
+                                  windowDragPreviewCapabilities(
+                                      clipboardTextCapabilities(
+                                          m_keyboardCapable
+                                              ? keyboardRouteCapabilities(
+                                                    m_inputCapable, m_mediaRecoveryCapable, m_mappedInputCapable
+                                                )
+                                              : QJsonArray{},
+                                          m_clipboardCapable
                                       ),
-                                      m_familyCapable
-                                  )}}
+                                      m_windowDragCapable
+                                  ),
+                                  m_windowDragMotionCapable
+                              ),
+                              m_windowDragMoveCapable
+                          ),
+                          m_splitCapable, m_surfaceCapable
+                      ),
+                      m_familyCapable
+                  )}}
             ))
           return;
         // Every new connection waits for enumeration rather than publishing a
@@ -2055,6 +2567,10 @@ private:
           return;
         require(m_hostMoveGates[packet.session].accept(observation), "Native move changed its retained grab");
         m_nativeMoves[packet.session] = observation;
+        const QPointer<Bridge> alive(this);
+        showReturnApproach({packet.session, packet.epoch}, observation);
+        if (!alive || m_shuttingDown || !m_established)
+          return;
         const auto metadata = m_hostMetadata.find(packet.session);
         const auto callback = onWindowMove;
         if (callback && metadata != m_hostMetadata.end())
@@ -2142,8 +2658,16 @@ private:
       const auto geometry = integer(object, "geometry");
       require(geometry != 0, "Missing painted-frame geometry");
       const auto current = m_hostGeometries.find(packet.session);
-      if (current != m_hostGeometries.end() && current->second == geometry)
+      if (current != m_hostGeometries.end() && current->second == geometry) {
+        const QPointer<Bridge> alive(this);
         m_native->ready(packet.session, packet.epoch, geometry);
+        if (alive && m_hostDrag && m_hostDrag->owner == Owner{packet.session, packet.epoch} &&
+            m_hostDrag->command.geometry == geometry && m_crossings.contains(packet.session)) {
+          m_hostDrag->frameReady = true;
+          windowDragDiagnostic("drag.split", "decoded", "First destination paint received");
+          presentTopProgress();
+        }
+      }
       break;
     }
     case MessageType::Input:
@@ -2173,10 +2697,38 @@ private:
       throw std::runtime_error("Message is not valid for the Mac host");
     }
   }
+  void prepareBlankSurface()
+  {
+    // A connection can warm only one blank surface, with no input
+    // region or identity. Hints never extend its lifetime, register a
+    // placement, arm a press or touch another viewer.
+    if (m_hosting || m_shuttingDown || !m_established || !m_surfaceCapable || !m_viewers.empty() || m_blankSurface ||
+        !m_nextSurface.hasExpired())
+      return;
+    m_nextSurface = QDeadlineTimer(1500);
+    const QPointer<Bridge> alive(this);
+    const auto generation = m_connectionGeneration;
+    auto prepared = Viewer::prepareDragSurface(m_screen);
+    if (alive && prepared && !m_shuttingDown && m_established && m_surfaceCapable &&
+        m_connectionGeneration == generation && m_viewers.empty()) {
+      m_blankSurface = std::move(prepared);
+      m_blankTimeout.start(650);
+    }
+  }
   void receiveViewer(const Packet &packet)
   {
     if (m_shuttingDown)
       return;
+    if (packet.type == MessageType::WindowDrag && !packet.session) {
+      const auto hint = parseObject(packet);
+      require(
+          m_surfaceCapable && !packet.epoch && hint.size() == 1 && hint.value("kind") == QJsonValue("prepare-surface"),
+          "Invalid or unnegotiated surface hint"
+      );
+      if (nativeWindowDragAvailable())
+        prepareBlankSurface();
+      return;
+    }
     if (packet.type == MessageType::Catalog) {
       require(packet.session == 0 && packet.epoch == 0, "Expected catalog connection scope");
       const auto value = parseObject(packet).value("windows");
@@ -2219,7 +2771,12 @@ private:
         );
         familyParent = parent->second.window;
       }
-      auto ownedViewer = std::make_unique<Viewer>(packet.session, packet.epoch, metadata);
+      auto ownedViewer = std::move(m_blankSurface);
+      const bool available = m_blankTimeout.isActive() && m_blankTimeout.remainingTime() > 0;
+      m_blankTimeout.stop();
+      if (!ownedViewer || !available || !m_surfaceCapable || !m_viewers.empty() || family ||
+          !ownedViewer->bindDragSurface(packet.session, packet.epoch, metadata))
+        ownedViewer = std::make_unique<Viewer>(packet.session, packet.epoch, metadata);
       auto *viewer = ownedViewer.get();
       if (!m_connectSource.isNull())
         observeWiredVideo(viewer, m_channel);
@@ -2280,7 +2837,14 @@ private:
           m_viewers.at(id).window.clear();
         forgetViewer(id, epoch, viewer, generation);
       });
-      m_viewers.emplace(id, View{packet.epoch, viewer, viewer});
+      const bool split = metadata.value("splitDrag").toBool();
+      require(
+          !split || (m_splitCapable && viewer->provisionalWindowDrag() && viewer->canSliceDrag()),
+          "Unnegotiated or undecorated split preview"
+      );
+      if (split)
+        viewer->setDragSlice(1, {}, false);
+      m_viewers.emplace(id, View{packet.epoch, viewer, viewer, {}, {}, split});
       ownedViewer.release();
       const QPointer<Bridge> familyGuard(this);
       const QPointer<Viewer> childGuard(viewer);
@@ -2302,8 +2866,14 @@ private:
                       alive->m_viewportEndpoint->requestWindowDrag(request, std::move(complete));
              },
              [alive, target, generation, id, epoch = packet.epoch](const WindowDragMove &observation) {
-               if (alive && target && alive->currentViewer(id, epoch, target, generation))
+               if (alive && target && alive->currentViewer(id, epoch, target, generation)) {
+                 const auto phase = observation.native.phase;
+                 if (phase == GnomeWindowDragEvent::Phase::End)
+                   target->coverReturnGrab(true, true);
+                 else if (phase != GnomeWindowDragEvent::Phase::Motion)
+                   target->coverReturnGrab(false);
                  alive->send(MessageType::WindowDrag, windowDragMoveJson(observation), id, epoch);
+               }
              }},
             viewer
         );
@@ -2331,7 +2901,46 @@ private:
     switch (packet.type) {
     case MessageType::WindowDrag: {
       require(m_windowDragMotionCapable && nativeWindowDragAvailable(), "Native window drag was not negotiated");
-      const auto command = parseWindowDragPreviewCommand(parseObject(packet));
+      const auto object = parseObject(packet);
+      if (object.value("kind") == QJsonValue("split-progress")) {
+        require(
+            m_splitCapable && found->second.split && viewer->provisionalWindowDrag() && object.size() == 5 &&
+                found->second.drag,
+            "Unexpected preview progress"
+        );
+        const auto drag = integer(object, "drag"), geometry = integer(object, "geometry"),
+                   sequence = integer(object, "sequence");
+        const auto distance = int(integer(object, "distance", INT32_MAX));
+        require(
+            distance > 0 && drag == viewer->windowDragId() && geometry == viewer->geometryRevision(),
+            "Mismatched preview progress"
+        );
+        // Obsolete progress may never supersede an in-flight authoritative position.
+        found->second.drag->progress(drag, geometry, sequence, distance);
+        break;
+      }
+      if (object.value("kind") == QJsonValue("return-cover")) {
+        const auto offset = object.value("offset").toDouble(-1);
+        require(
+            m_splitCapable && found->second.split && !viewer->provisionalWindowDrag() && object.size() == 6 &&
+                object.value("covered").isBool() && offset >= 0 && offset <= 1 &&
+                object.value("covered").toBool() == (offset > 0),
+            "Invalid return presentation"
+        );
+        const auto grab = integer(object, "grab"), surface = integer(object, "surface"),
+                   geometry = integer(object, "geometry");
+        const bool covered = object.value("covered").toBool();
+        auto &view = found->second;
+        if (covered && view.watcher && view.watcher->moving(grab, surface, geometry)) {
+          view.coveredGrab = grab;
+          viewer->coverReturnGrab(true, false, offset);
+        } else if (!covered && view.coveredGrab == grab && viewer->geometryRevision() == geometry) {
+          view.coveredGrab = 0;
+          viewer->coverReturnGrab(false);
+        }
+        break;
+      }
+      const auto command = parseWindowDragPreviewCommand(object);
       require(
           viewer->provisionalWindowDrag() && viewer->windowDragId() == command.drag,
           "Window drag control changed the exact preview"
@@ -2363,10 +2972,37 @@ private:
              [alive, target, generation, id = packet.session, epoch = packet.epoch](const auto &reply) {
                if (alive && target && alive->currentViewer(id, epoch, target, generation))
                  alive->send(MessageType::WindowDrag, windowDragPreviewJson(reply), id, epoch);
+             },
+             [target, split = found->second.split](const WindowDragPreviewCommand &move, const QRect &placed) {
+               if (!target || !split || !target->provisionalWindowDrag())
+                 return;
+               const QPoint pointer(move.x, move.y);
+               if (move.kind == WindowDragPreviewCommand::Kind::Drop) {
+                 target->releaseDragSlice(placed, pointer);
+                 return;
+               }
+               const QPointF anchor(move.anchorX, move.anchorY);
+               if (const auto shift = WindowDragSplit::below(placed, anchor, pointer))
+                 target->setDragSlice(*shift, anchor);
+               else
+                 target->setDragSlice(0);
+             },
+             [target] { return target && target->dragSliceSettled(); },
+             [target, split = found->second.split]() -> std::optional<WindowDragPreviewController::Paint> {
+               const auto surface = target && split ? target->mappedDragPreview() : std::nullopt;
+               if (!surface || !target->windowHandle())
+                 return {};
+               return WindowDragPreviewController::Paint::fromWindow(
+                   *target->windowHandle(), surface->association, surface->geometry, 0, surface->surface
+               );
              }},
             viewer
         );
         found->second.drag = controller;
+        viewer->onDragFrame = [waiting = QPointer<WindowDragPreviewController>(controller)] {
+          if (waiting)
+            waiting->frameAvailable();
+        };
       }
       controller->receive(command);
 #endif
@@ -2450,6 +3086,8 @@ private:
   }
   void stopViewers()
   {
+    m_blankTimeout.stop();
+    m_blankSurface.reset();
     if (m_returnDrag)
       cancelWindowReturn(m_returnDrag->binding);
     auto viewers = std::move(m_viewers);
@@ -2540,6 +3178,8 @@ private:
     const Viewer *identity;
     QPointer<WindowDragPreviewController> drag{};
     QPointer<WindowDragWatcher> watcher{};
+    bool split = false;
+    std::uint64_t coveredGrab = 0;
   };
   bool m_hosting, m_established = false, m_cleaning = false, m_catalogReady = false;
   const bool m_clipboardPolicy;
@@ -2577,7 +3217,17 @@ private:
   bool m_clipboardCapable = false;
   bool m_windowDragCapable = false;
   bool m_windowDragMotionCapable = false;
-  bool m_windowDragMoveCapable = false;
+  bool m_windowDragMoveCapable = false, m_splitCapable = false, m_surfaceCapable = false;
+  std::unique_ptr<Viewer> m_blankSurface;
+  QTimer m_blankTimeout;
+  QDeadlineTimer m_nextSurface{0};
+  struct Crossing
+  {
+    QRect mac, ubuntu;
+    std::uint64_t geometry;
+  };
+  std::optional<LocalWindowDrag> m_splitBegin;
+  std::map<std::uint64_t, Crossing> m_crossings;
   bool m_familyCapable = false;
   WindowFamilies m_families;
   std::unique_ptr<FocusedClipboard> m_clipboard;
@@ -2599,6 +3249,22 @@ private:
   std::map<std::uint64_t, WindowDragMoveGate> m_hostMoveGates;
   std::map<std::uint64_t, QJsonObject> m_hostMetadata;
   std::map<std::uint64_t, WindowDragMove> m_nativeMoves;
+  struct ReturnApproach
+  {
+    Owner owner;
+    std::uint64_t connection, grab, surface, geometry;
+    LocalWindowPointer press;
+    Point anchor;
+    Rect bounds;
+    QPointer<Viewer> preview;
+    std::optional<QPoint> routed{};
+    double offset = 0;
+    std::uint64_t sample = 0;
+    int menu = 0;
+  };
+  std::optional<LocalWindowPointer> m_remoteDown;
+  QDeadlineTimer m_remoteDownDeadline;
+  std::optional<ReturnApproach> m_approach;
   struct ReturnDrag
   {
     WindowDragBinding binding;
@@ -2609,7 +3275,10 @@ private:
     Rect frame;
     QPointer<Viewer> preview;
     std::uint64_t beforePaint = 0, acknowledged = 0;
-    bool drop = false, committing = false, waitingReported = false, pendingMove = false;
+    bool drop = false, committing = false, waitingReported = false, pendingMove = false, inspecting = false;
+    bool promoting = false;
+    int top = 0, menu = 0;
+    QDeadlineTimer coverRefresh{}, inspectAfter{};
   };
   std::optional<ReturnDrag> m_returnDrag;
   std::map<std::uint64_t, QPointF> m_dragAnchors;
@@ -2621,7 +3290,8 @@ private:
     std::optional<WindowDragPreviewReply> painted;
     std::optional<WindowDragRelease> release;
     bool dropAccepted = false;
-    bool gripRetained = false;
+    bool gripRetained = false, frameReady = false;
+    int progress = 0, entryX = 0;
   };
   std::optional<HostDrag> m_hostDrag;
   std::map<std::uint64_t, std::uint64_t> m_mediaRecoveryRequests;
@@ -2985,7 +3655,11 @@ int main(int argc, char **argv)
                 return bridge.dropWindowDrag(binding, command, release);
               },
               [&](const WindowDragBinding &binding) { bridge.finishWindowDrag(binding); },
-              [&](const WindowDragBinding &binding) { return bridge.topWindowGripY(binding); }
+              [&](const WindowDragBinding &binding) { return bridge.topWindowGripY(binding); },
+              [&](const LocalWindowMove &move, const LocalWindowMoveProgress &progress) {
+                bridge.returnProgress(move, progress);
+              },
+              [&](const WindowDragBinding &binding) { return bridge.earlyTopWindowGripY(binding); }
           }
       );
       bridge.onWindowMove = [&windowDrag](std::uint32_t window, Owner owner, const WindowDragMove &move) {

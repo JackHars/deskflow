@@ -352,7 +352,8 @@ bool validCapabilities(std::uint64_t value)
   return (value & localInputKeyboardCapability) && !(value & ~localInputKnownCapabilities) &&
          (!(value & localInputMappedCapability) || (value & localInputFullCapability)) &&
          (!(value & localInputWindowDragCapability) || (value & localInputWindowPointerCapability)) &&
-         (!(value & localInputWindowMoveCapability) || (value & localInputWindowDragCapability));
+         (!(value & (localInputWindowMoveCapability | localInputWindowProgressCapability)) ||
+          (value & localInputWindowDragCapability));
 }
 bool scopeAllows(ForwardingScope scope, const OriginalInputRecord &record)
 {
@@ -522,7 +523,8 @@ enum class LocalInputChannel::Type : std::uint8_t
   WindowPointer,
   WindowDrag,
   WindowDragStatus,
-  WindowMove
+  WindowMove,
+  WindowMoveProgress
 };
 
 LocalInputChannel::LocalInputChannel(
@@ -674,6 +676,10 @@ bool LocalInputChannel::supportsWindowDrag() const
 {
   return supportsWindowPointer() && (m_capabilities & localInputWindowDragCapability);
 }
+bool LocalInputChannel::supportsWindowProgress() const
+{
+  return supportsWindowDrag() && (m_capabilities & localInputWindowProgressCapability);
+}
 bool LocalInputChannel::supportsWindowMove() const
 {
   return supportsWindowDrag() && (m_capabilities & localInputWindowMoveCapability);
@@ -685,10 +691,23 @@ bool LocalInputChannel::sendWindowMove(const LocalWindowMove &move)
     return false;
   return send(Type::WindowMove, encodeWindowMove(move));
 }
+bool LocalInputChannel::sendWindowMoveProgress(const LocalWindowMoveProgress &value)
+{
+  if (QThread::currentThread() != thread() || !fresh() || m_role != LocalInputRole::Core || !supportsWindowMove() ||
+      !supportsWindowProgress() || !m_windowMoveGate.progress(value))
+    return false;
+  Writer out;
+  for (auto number : {value.offer, value.captureEpoch, value.pressSequence, value.sequence})
+    out.number(number, 8);
+  out.number(static_cast<std::uint32_t>(value.x), 4);
+  out.number(static_cast<std::uint32_t>(value.y), 4);
+  return send(Type::WindowMoveProgress, out.data);
+}
 bool LocalInputChannel::sendWindowDrag(const LocalWindowDrag &drag)
 {
   if (QThread::currentThread() != thread() || !fresh() || m_role != LocalInputRole::Core || !supportsWindowDrag() ||
-      (drag.returnOffer && !supportsWindowMove()) || !m_windowDragGate.accept(drag))
+      (drag.returnOffer && !supportsWindowMove()) ||
+      (drag.kind == LocalWindowDrag::Kind::Progress && !supportsWindowProgress()) || !m_windowDragGate.accept(drag))
     return false;
   return send(Type::WindowDrag, encodeWindowDrag(drag));
 }
@@ -882,7 +901,8 @@ void LocalInputChannel::read()
         require(header.number(4) == magic && header.number(2) == version, "Invalid local input protocol");
         const auto typeNumber = header.number(1);
         require(
-            typeNumber >= 1 && typeNumber <= static_cast<unsigned>(Type::WindowMove), "Unknown local input message"
+            typeNumber >= 1 && typeNumber <= static_cast<unsigned>(Type::WindowMoveProgress),
+            "Unknown local input message"
         );
         const auto type = static_cast<Type>(typeNumber);
         require(
@@ -1213,6 +1233,26 @@ void LocalInputChannel::receive(Type type, const QByteArray &payload)
     return;
   }
   Reader in{payload};
+  if (type == Type::WindowMoveProgress) {
+    require(
+        m_role == LocalInputRole::Host && supportsWindowMove() && supportsWindowProgress(),
+        "Invalid return progress sender or capability"
+    );
+    LocalWindowMoveProgress progress{
+        in.number(8),
+        in.number(8),
+        in.number(8),
+        in.number(8),
+        static_cast<std::int32_t>(in.signed32()),
+        static_cast<std::int32_t>(in.signed32())
+    };
+    in.end();
+    require(progress.valid(), "Invalid return progress");
+    // Native end or cancellation can overtake a position in the opposite direction.
+    if (m_windowMoveGate.progress(progress))
+      notify(this, onWindowMoveProgress, progress);
+    return;
+  }
   if (type == Type::WindowMove) {
     require(m_role == LocalInputRole::Core && supportsWindowMove(), "Invalid native move sender or capability");
     const auto move = decodeWindowMove(in);
@@ -1241,7 +1281,8 @@ void LocalInputChannel::receive(Type type, const QByteArray &payload)
     const auto drag = decodeWindowDrag(in);
     in.end();
     require(
-        (!drag.returnOffer || supportsWindowMove()) && m_windowDragGate.accept(drag),
+        (!drag.returnOffer || supportsWindowMove()) &&
+            (drag.kind != LocalWindowDrag::Kind::Progress || supportsWindowProgress()) && m_windowDragGate.accept(drag),
         "Invalid, replayed or discontinuous window drag"
     );
     notify(this, onWindowDrag, drag);

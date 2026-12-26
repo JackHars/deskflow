@@ -22,7 +22,10 @@ struct LocalWindowDrag
     Hold,
     Cancel,
     Drop,
-    Finish
+    Finish,
+    // Passive vertical progress only. This is never a command the Host
+    // may acknowledge, a heartbeat or a candidate for release.
+    Progress
   };
   Kind kind = Kind::Begin;
   WindowDragEdgeSide side = WindowDragEdgeSide::Left;
@@ -63,7 +66,9 @@ inline bool validLocalWindowDrag(const LocalWindowDrag &value) noexcept
       : value.kind == LocalWindowDrag::Kind::Cancel && release                                 ? true
                                                                : !value.releaseSequence && !value.releaseTime;
   return releaseValid && value.returnOffer <= ((std::uint64_t{1} << 53) - 1) &&
-         value.kind >= LocalWindowDrag::Kind::Begin && value.kind <= LocalWindowDrag::Kind::Finish &&
+         value.kind >= LocalWindowDrag::Kind::Begin && value.kind <= LocalWindowDrag::Kind::Progress &&
+         (value.kind != LocalWindowDrag::Kind::Progress ||
+          (!value.returnOffer && value.side == WindowDragEdgeSide::Top && value.sourceY == value.source.y)) &&
          value.side >= WindowDragEdgeSide::Left && value.side <= WindowDragEdgeSide::Bottom && value.drag &&
          value.drag <= ((std::uint64_t{1} << 53) - 1) && value.server && value.recipient && value.boundary &&
          value.captureEpoch && value.pressSequence && value.pressTime && value.sequence > value.pressSequence &&
@@ -84,6 +89,8 @@ public:
       if (m_current || value.drag <= m_last)
         return false;
       m_last = value.drag;
+      m_progress = value.sequence;
+      m_moved = false;
     } else {
       if (!m_current || !m_current->sameDrag(value))
         return false;
@@ -92,9 +99,21 @@ public:
         return false;
       if (value.kind == LocalWindowDrag::Kind::Finish && m_current->kind != LocalWindowDrag::Kind::Drop)
         return false;
-      if (value.kind == LocalWindowDrag::Kind::Motion) {
-        if (value.sequence <= m_current->sequence)
+      if (value.kind == LocalWindowDrag::Kind::Progress) {
+        auto expected = *m_current;
+        expected.kind = value.kind;
+        expected.sequence = value.sequence;
+        expected.destinationY = value.destinationY;
+        if (m_moved || value != expected || value.sequence <= m_progress ||
+            value.destinationY > m_current->destinationY)
           return false;
+        m_progress = value.sequence;
+        return true; // Preserve the entire authoritative command, including its sequence.
+      }
+      if (value.kind == LocalWindowDrag::Kind::Motion) {
+        if (value.sequence <= m_current->sequence || value.sequence < m_progress)
+          return false;
+        m_moved = true;
       } else {
         auto expected = *m_current;
         expected.kind = value.kind;
@@ -116,7 +135,7 @@ public:
   }
   bool matchesReply(const LocalWindowDrag &value) const noexcept
   {
-    if (!validLocalWindowDrag(value))
+    if (!validLocalWindowDrag(value) || value.kind == LocalWindowDrag::Kind::Progress)
       return false;
     const auto matches = [&](const LocalWindowDrag &expected) {
       return expected.drag == value.drag && expected.sameDrag(value) && value.sequence <= expected.sequence &&
@@ -133,7 +152,8 @@ private:
   // updates for exactly one current drag and rejects every retired ID.
   std::array<LocalWindowDrag, 8> m_retired{};
   std::size_t m_nextRetired = 0;
-  std::uint64_t m_last = 0;
+  std::uint64_t m_last = 0, m_progress = 0;
+  bool m_moved = false;
 };
 struct LocalWindowDragStatus
 {
@@ -153,8 +173,8 @@ struct LocalWindowDragStatus
 };
 inline bool validLocalWindowDragStatus(const LocalWindowDragStatus &value)
 {
-  return validLocalWindowDrag(value.command) && value.kind >= LocalWindowDragStatus::Kind::Ready &&
-         value.kind <= LocalWindowDragStatus::Kind::TopGrip &&
+  return validLocalWindowDrag(value.command) && value.command.kind != LocalWindowDrag::Kind::Progress &&
+         value.kind >= LocalWindowDragStatus::Kind::Ready && value.kind <= LocalWindowDragStatus::Kind::TopGrip &&
          (value.kind == LocalWindowDragStatus::Kind::TopGrip
               ? value.topInset && value.command.kind == LocalWindowDrag::Kind::Begin && !value.command.returnOffer &&
                     value.command.side == WindowDragEdgeSide::Top && value.command.sourceY == value.command.source.y &&

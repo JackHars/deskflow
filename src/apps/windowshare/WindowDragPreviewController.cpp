@@ -86,7 +86,8 @@ WindowDragPreviewController::WindowDragPreviewController(Providers providers, QO
     : QObject(parent),
       m_providers(std::move(providers))
 {
-  m_poll.setInterval(10);
+  m_poll.setInterval(8);
+  m_poll.setTimerType(Qt::PreciseTimer);
   connect(&m_poll, &QTimer::timeout, this, [this] { poll(); });
 }
 WindowDragPreviewController::~WindowDragPreviewController()
@@ -126,18 +127,25 @@ bool WindowDragPreviewController::receive(const WindowDragPreviewCommand &comman
     deny();
     return false;
   }
-  if (!m_command)
+  if (!m_command) {
     m_deadline = QDeadlineTimer(30000);
+    m_initialSequence = command.sequence;
+  }
+  if (command.kind != WindowDragPreviewCommand::Kind::Hold)
+    m_progress.reset();
   m_command = command;
   m_silence = QDeadlineTimer(350);
-  m_poll.start();
+  if (!m_poll.isActive())
+    m_poll.start();
   if (command.kind == WindowDragPreviewCommand::Kind::Drop) {
     m_drop = true;
     m_deadline = QDeadlineTimer(qMin<qint64>(m_deadline.remainingTime(), 1500));
     m_silence = m_deadline;
   }
   const QPointer<WindowDragPreviewController> alive(this);
-  poll();
+  present();
+  if (alive)
+    poll();
   return alive && !m_stopped;
 }
 bool WindowDragPreviewController::native(
@@ -178,20 +186,78 @@ bool WindowDragPreviewController::native(
     m_busy = false;
   return started;
 }
+bool WindowDragPreviewController::progress(
+    std::uint64_t drag, std::uint64_t geometry, std::uint64_t sequence, int distance
+)
+{
+  if (!current() || m_drop || m_dropped || !m_providers.present || m_command->drag != drag ||
+      m_command->geometry != geometry || m_command->sequence != m_initialSequence ||
+      sequence <= (m_progress ? m_progress->sequence : m_initialSequence) || distance <= 0 ||
+      std::int64_t(m_command->y) - distance < INT32_MIN || (m_progress && m_command->y - distance > m_progress->y))
+    return false;
+  auto visual = *m_command;
+  visual.sequence = sequence;
+  visual.kind = WindowDragPreviewCommand::Kind::Move;
+  visual.y -= distance;
+  m_progress = visual;
+  present();
+  return true;
+}
+void WindowDragPreviewController::present()
+{
+  if (!m_providers.present || !m_command || !m_surface || !m_placement || m_stopped)
+    return;
+  // Many consecutive positions share the same clamped native frame.
+  // Present the latest slice even while an older placement is being
+  // verified. Only the exact native check may acknowledge movement.
+  const auto origin = m_surface->origin(*m_command);
+  const auto frame = m_placement->frame;
+  if (!origin)
+    return;
+  // A small sideways movement must not freeze a vertical reveal while
+  // waiting for the next horizontal placement. The current native surface
+  // must still contain the grip on the same clamped edge. This is only a
+  // paint update. Acknowledgements always use the actual verified frame.
+  const auto command = m_progress.value_or(*m_command);
+  const bool lateral = !m_drop && m_verified && origin->y() == frame.top() && frame.contains(command.x, command.y) &&
+                       std::any_of(m_surface->workAreas.begin(), m_surface->workAreas.end(), [&](const QRect &area) {
+                         return area.contains(frame) && area.contains(QRect(*origin, frame.size()));
+                       });
+  if (*origin == frame.topLeft() || lateral) {
+    const auto show = m_providers.present;
+    show(command, frame);
+  }
+}
+std::optional<WindowDragPreviewController::Paint> WindowDragPreviewController::firstSurface() const
+{
+  const QPointer<const WindowDragPreviewController> alive(this);
+  const auto read = m_providers.paint;
+  const auto painted = read ? read() : std::nullopt;
+  if (!alive || m_stopped)
+    return {};
+  if (painted)
+    return painted->serial ? painted : std::nullopt;
+  if (m_verified || m_drop || !m_providers.mapped || !m_command || m_initialSequence != m_command->sequence ||
+      (m_surface && m_surface->serial))
+    return {};
+  const auto mapped = m_providers.mapped;
+  const auto surface = mapped();
+  return surface && !surface->serial ? surface : std::nullopt;
+}
 void WindowDragPreviewController::startMove()
 {
   if (!m_command || !m_providers.paint)
     return deny();
   const QPointer<WindowDragPreviewController> alive(this);
-  const auto read = m_providers.paint;
-  const auto paint = read();
-  if (!alive)
+  const auto paint = firstSurface();
+  if (!alive || m_stopped)
     return;
-  if (!paint || paint->geometry != m_command->geometry || !paint->serial || !paint->surface || paint->client.isEmpty())
-    return; // Finite first-frame wait; a timer cannot fabricate a paint.
+  if (!paint || paint->geometry != m_command->geometry || !paint->surface || paint->association.isEmpty() ||
+      paint->client.isEmpty())
+    return; // Wait for the actual map or a real first frame.
   if (!m_surface)
     m_surface = paint;
-  if (!exactPaint(*paint))
+  if (!m_surface->sameSurface(*paint))
     return deny();
   m_work = *m_command;
   m_work->kind = WindowDragPreviewCommand::Kind::Move;
@@ -201,14 +267,16 @@ void WindowDragPreviewController::startMove()
           GnomeWindowDragAction::Place, work,
           [this](const auto &placed) {
             const QPointer<WindowDragPreviewController> alive(this);
-            const auto read = m_providers.paint;
-            const auto paint = read ? read() : std::nullopt;
-            if (!alive)
+            const auto paint = firstSurface();
+            if (!alive || m_stopped)
               return;
-            if (!paint || !exactPaint(*paint))
+            if (!paint || !m_surface || !m_surface->sameSurface(*paint))
               return deny();
             m_placement = placed;
             m_beforePaint = paint;
+            present();
+            if (!alive || m_stopped)
+              return;
             const auto repaint = m_providers.repaint;
             if (repaint)
               repaint();
@@ -220,14 +288,32 @@ void WindowDragPreviewController::startMove()
 void WindowDragPreviewController::verifyPaint()
 {
   const QPointer<WindowDragPreviewController> alive(this);
-  const auto read = m_providers.paint;
-  const auto painted = read ? read() : std::nullopt;
-  if (!alive)
+  const auto painted = firstSurface();
+  if (!alive || m_stopped)
     return;
-  if (!painted || !exactPaint(*painted))
+  if (!painted || !m_surface || !m_surface->sameSurface(*painted))
     return deny();
+  if (!m_beforePaint->serial && !painted->serial)
+    return; // Placed, still transparent. No acknowledgement or input.
+  if (!exactPaint(*painted))
+    return deny();
+  if (!m_beforePaint->serial) {
+    // The decoded image may have been submitted while Place was in
+    // flight. Require a newer paint of the placed surface even in that
+    // race. The image can already be visible while its witness catches up.
+    m_beforePaint = painted;
+    const auto repaint = m_providers.repaint;
+    if (repaint)
+      repaint();
+    return;
+  }
   if (painted->serial <= m_beforePaint->serial)
     return;
+  if (m_drop && m_providers.settled) {
+    const auto settled = m_providers.settled;
+    if (!settled() || !alive || m_stopped)
+      return;
+  }
   m_paint = painted->serial;
   m_beforePaint.reset();
   const auto work = *m_work;
@@ -251,6 +337,7 @@ void WindowDragPreviewController::acknowledge(const WindowDragPreviewCommand &wo
     return;
   if (!current() || !paint || !exactPaint(*paint) || !m_placement || !m_paint)
     return deny();
+  m_verified = true;
   auto acknowledged = work;
   if (dropped) {
     acknowledged.kind = WindowDragPreviewCommand::Kind::Drop;
@@ -277,6 +364,14 @@ void WindowDragPreviewController::drop()
       alive)
     deny();
 }
+void WindowDragPreviewController::frameAvailable()
+{
+  // React to the first compositor map and the exact post-placement
+  // paint without waiting for a timer tick. This signal is only a wakeup.
+  // Both paths still read the provider and use the ordinary native gates.
+  if (!m_work || m_beforePaint || m_drop)
+    poll();
+}
 void WindowDragPreviewController::poll()
 {
   if (m_stopped || m_dropped || !m_command)
@@ -285,12 +380,26 @@ void WindowDragPreviewController::poll()
     return deny();
   if (m_busy)
     return;
+  // Once the first position has been confirmed, an obsolete placement
+  // cannot authorize anything. Use the next frame for the newest position
+  // instead of waiting a full paint and readback for every old sample.
+  // Each Place still checks the native position and surface. The first
+  // and final paints, and every position we report, are always verified.
+  if (m_verified && m_beforePaint && m_work && m_work->sequence < m_command->sequence)
+    m_beforePaint.reset();
   if (m_beforePaint)
     return verifyPaint();
   if (!m_work || m_work->sequence != m_command->sequence)
     return startMove();
-  if (m_drop && m_placement && m_paint)
+  if (m_drop && m_placement && m_paint) {
+    if (m_providers.settled) {
+      const QPointer<WindowDragPreviewController> alive(this);
+      const auto settled = m_providers.settled;
+      if (!settled() || !alive || m_stopped)
+        return;
+    }
     return drop();
+  }
   if (m_command->kind == WindowDragPreviewCommand::Kind::Hold) {
     // One heartbeat per received Hold, not an autonomous liveness extension.
     m_command->kind = WindowDragPreviewCommand::Kind::Move;

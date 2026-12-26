@@ -7,6 +7,7 @@
  */
 
 #include "platform/OSXComputer.h"
+#include "platform/OSXBackgroundCursor.h"
 
 #include "arch/Arch.h"
 #include "arch/ArchException.h"
@@ -664,11 +665,7 @@ void OSXComputer::showCursor()
 {
   LOG_DEBUG("showing cursor");
 
-  CFStringRef propertyString = CFStringCreateWithCString(nullptr, "SetsCursorInBackground", kCFStringEncodingMacRoman);
-
-  CGSSetConnectionProperty(_CGSDefaultConnection(), _CGSDefaultConnection(), propertyString, kCFBooleanTrue);
-
-  CFRelease(propertyString);
+  deskflow::allowBackgroundCursor();
 
   CGError error = CGDisplayShowCursor(m_displayID);
   if (error != kCGErrorSuccess) {
@@ -687,11 +684,7 @@ void OSXComputer::hideCursor()
 {
   LOG_DEBUG("hiding cursor");
 
-  CFStringRef propertyString = CFStringCreateWithCString(nullptr, "SetsCursorInBackground", kCFStringEncodingMacRoman);
-
-  CGSSetConnectionProperty(_CGSDefaultConnection(), _CGSDefaultConnection(), propertyString, kCFBooleanTrue);
-
-  CFRelease(propertyString);
+  deskflow::allowBackgroundCursor();
 
   CGError error = CGDisplayHideCursor(m_displayID);
   if (error != kCGErrorSuccess) {

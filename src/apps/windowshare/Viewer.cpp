@@ -4,6 +4,8 @@
  */
 #include "Viewer.h"
 #include "VideoDecoder.h"
+#include "WindowDragDiagnostics.h"
+#include "WindowDragSplit.h"
 
 #include <QApplication>
 #include <QCloseEvent>
@@ -290,6 +292,19 @@ std::optional<GnomePreparationTarget> Viewer::waylandPreparationTarget() const
 {
   return m_committed ? waylandDragTarget() : std::nullopt;
 }
+std::optional<Viewer::MappedPreview> Viewer::mappedDragPreview() const
+{
+  if (!provisionalWindowDrag() || !canSliceDrag() || !m_previewFrame || !m_previewFrame->ready() || !m_mappedWayland ||
+      !m_waylandAssociation || !familyInputAvailable() || m_viewportClosed || !m_connected || m_failed || m_returned ||
+      m_waitingRecoveryPaint || m_videoRecovering || m_videoPaused || m_readySent || m_resizing || isMinimized() ||
+      !isVisible() || !m_error.isEmpty())
+    return {};
+  const auto native = readWaylandViewport(windowHandle());
+  if (!native || native != m_mappedWayland ||
+      !currentWaylandAssociation(windowHandle(), *native, *m_waylandAssociation))
+    return {};
+  return MappedPreview{m_waylandAssociation->token, m_geometry, m_waylandSurfaceIncarnation};
+}
 std::optional<GnomePreparationTarget> Viewer::waylandDragTarget() const
 {
   if (provisionalWindowDrag() && (!m_previewFrame || !m_previewFrame->ready()))
@@ -493,9 +508,15 @@ QString Viewer::viewportUnavailableReason() const
 }
 
 Viewer::Viewer(std::uint64_t session, std::uint64_t epoch, const QJsonObject &metadata, QWidget *parent)
+    : Viewer(session, epoch, metadata, parent, false)
+{
+}
+
+Viewer::Viewer(std::uint64_t session, std::uint64_t epoch, const QJsonObject &metadata, QWidget *parent, bool blank)
     : QWidget(parent, Qt::Window),
       m_session(session),
       m_epoch(epoch),
+      m_blank(blank),
       m_decoder(std::make_shared<VideoDecoder>())
 {
   setAttribute(Qt::WA_OpaquePaintEvent);
@@ -553,8 +574,17 @@ Viewer::Viewer(std::uint64_t session, std::uint64_t epoch, const QJsonObject &me
   m_decodeWorker = new QObject;
   m_decodeWorker->moveToThread(&m_decodeThread);
   connect(&m_decodeThread, &QThread::finished, m_decodeWorker, &QObject::deleteLater);
-  m_decodeThread.start(QThread::LowPriority);
-  if (m_session == 0 || m_epoch == 0)
+  m_decodeThread.start(blank || metadata.value("splitDrag").toBool() ? QThread::NormalPriority : QThread::LowPriority);
+  if (blank) {
+    m_connected = false;
+    setWindowFlags(Qt::Window | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput);
+    setAttribute(Qt::WA_ShowWithoutActivating);
+    setAttribute(Qt::WA_OpaquePaintEvent, false);
+    setAttribute(Qt::WA_TranslucentBackground);
+    setFocusPolicy(Qt::NoFocus);
+    setMinimumSize(2, 2);
+    resize(2, 2);
+  } else if (m_session == 0 || m_epoch == 0)
     fail(QStringLiteral("Invalid window session"));
   else
     applyMetadata(metadata);
@@ -563,11 +593,42 @@ Viewer::Viewer(std::uint64_t session, std::uint64_t epoch, const QJsonObject &me
 #endif
 }
 
+std::unique_ptr<Viewer> Viewer::prepareDragSurface(int screen)
+{
+  std::unique_ptr<Viewer> surface(new Viewer(0, 0, {}, nullptr, true));
+  surface->placeOnScreen(screen);
+  surface->show();
+  return surface;
+}
+
+bool Viewer::bindDragSurface(std::uint64_t session, std::uint64_t epoch, const QJsonObject &metadata)
+{
+  if (!m_blank || m_session || m_epoch || m_geometry || m_returned || m_failed || !isVisible() || isMinimized() ||
+      !session || !epoch || !metadata.value("splitDrag").toBool() || !revision(metadata.value("windowDrag")) ||
+      metadata.value("phase") == QJsonValue("remote") || parseWindowFamily(metadata))
+    return false;
+  // Only Opened can supply an owner and geometry. No registration, paint
+  // serial or interaction from the blank surface can cross this boundary.
+  const auto handle = internalWinId();
+  m_session = session;
+  m_epoch = epoch;
+  m_blank = false;
+  m_connected = true;
+  setMinimumSize(96, 64);
+  applyMetadata(metadata);
+  if (!handle || internalWinId() != handle || !isVisible() || !canSliceDrag() || !provisionalWindowDrag() || m_failed ||
+      m_returned || m_framePaintSerial || m_waylandAssociation)
+    return false;
+  setDragSlice(1, {}, false);
+  return true;
+}
+
 Viewer::~Viewer()
 {
   *m_familyLife = false; // QWidget can emit parent signals after these members are gone.
 
   onViewportInvalidated = {};
+  onDragFrame = {};
   onForwardingFenceChanged = {};
   invalidateViewport();
 #ifdef WINDOWSHARE_X11
@@ -584,7 +645,7 @@ Viewer::~Viewer()
 
 void Viewer::applyMetadata(const QJsonObject &metadata)
 {
-  if (m_failed || m_returned)
+  if (m_blank || m_failed || m_returned)
     return;
   const auto family = parseWindowFamily(metadata);
   if (m_geometry && (bool(family) != bool(m_family) || (family && !family->sameAttachment(*m_family)))) {
@@ -621,6 +682,7 @@ void Viewer::applyMetadata(const QJsonObject &metadata)
     applyWindowFrame(metadata, QSizeF(sourceWidth, sourceHeight), firstMetadata);
   if (firstMetadata && drag) {
     m_windowDrag = drag;
+    windowDragDiagnostic("drag.viewer", "created", "Created the provisional surface");
     // The original press still belongs to the source. Painting a provisional
     // window must not request activation or deliver keyboard/pointer input.
     setAttribute(Qt::WA_ShowWithoutActivating);
@@ -658,6 +720,21 @@ void Viewer::applyMetadata(const QJsonObject &metadata)
     releaseInput(KeyboardRouteReason::GeometryChanged);
     if (!guard)
       return;
+  }
+  if (drag && (firstMetadata || geometry != m_geometry)) {
+    const bool small =
+        WindowDragSplit::smallVideo(metadata.value("pixelWidth").toInt(), metadata.value("pixelHeight").toInt());
+    // A small interactive window decodes in a few milliseconds on the CPU.
+    // Avoid opening a GPU device on its first frame. When a resize takes it
+    // above the threshold the next geometry starts a new independent GOP.
+    // Outstanding callbacks retain their own decoder and generation.
+    if (firstMetadata && metadata.value("splitDrag").toBool() && small) {
+      m_smallPreview = true;
+      m_decoder = std::make_shared<VideoDecoder>(false);
+    } else if (m_smallPreview && !small) {
+      m_smallPreview = false;
+      m_decoder = std::make_shared<VideoDecoder>();
+    }
   }
   m_geometry = geometry;
   m_source = QSizeF(sourceWidth, sourceHeight);
@@ -910,6 +987,13 @@ void Viewer::receiveFrame(const QByteArray &accessUnit, std::uint64_t geometry)
     }
     return;
   }
+  if (provisionalWindowDrag() && !m_firstPacketLogged) {
+    m_firstPacketLogged = true;
+    windowDragDiagnostic(
+        "drag.viewer", "received", "First video packet queued",
+        {{"smallVideo", m_smallPreview}, {"bytes", accessUnit.size()}}
+    );
+  }
   ++m_pendingFrames;
   m_pendingBytes += accessUnit.size();
   std::uint64_t metricSequence = 0;
@@ -987,6 +1071,10 @@ void Viewer::receiveFrame(const QByteArray &accessUnit, std::uint64_t geometry)
                 self->m_metricImage = metricSequence;
                 self->m_metricReceivedAt = receivedAt;
               }
+              if (self->m_image.isNull() && self->provisionalWindowDrag())
+                windowDragDiagnostic(
+                    "drag.viewer", "decoded", "First video image decoded", {{"hardware", result->hardwareFrame}}
+                );
               self->m_image = std::move(result->image);
               self->m_frameGeometry = geometry;
               if (resetDecoder)
@@ -1007,6 +1095,21 @@ void Viewer::committed()
   const bool endingPreview = m_windowDrag && !m_committed;
   m_committed = true;
   if (endingPreview) {
+    const auto released = m_releaseGrip;
+    setDragSlice(0, {}, false);
+    // The host sends Accepted just before Core switches the pointer.
+    // Bridge that final compositor frame with the stationary release
+    // indicator. The first native pointer event retires it immediately.
+    // Never hold input or keep a cursor on a missed enter.
+    if (released && isVisible() && !underMouse()) {
+      m_releaseGrip = released;
+      QTimer::singleShot(50, this, [this] {
+        if (m_releaseGrip) {
+          m_releaseGrip.reset();
+          update();
+        }
+      });
+    }
     m_previewFrame.reset();
     const QPointer<Viewer> alive(this);
     setAttribute(Qt::WA_ShowWithoutActivating, false);
@@ -1014,7 +1117,7 @@ void Viewer::committed()
     // On Wayland that destroys the exact placed surface and GNOME recenters
     // its replacement. Change this hint on the live QWindow, and mirror it in
     // QWidget so a later legitimate recreation cannot restore no-focus.
-    const auto flags = windowFlags() & ~Qt::WindowDoesNotAcceptFocus;
+    const auto flags = windowFlags() & ~(Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput);
     overrideWindowFlags(flags);
     if (auto *native = windowHandle())
       native->setFlags(flags);
@@ -1322,6 +1425,15 @@ std::optional<QPointF> Viewer::mapToSource(QPointF position, bool clampDrag) con
 
 bool Viewer::event(QEvent *event)
 {
+  if (m_blank)
+    return QWidget::event(event);
+  if (m_committed && m_releaseGrip &&
+      (event->isPointerEvent() || event->type() == QEvent::Enter || event->type() == QEvent::Leave ||
+       event->type() == QEvent::Hide || event->type() == QEvent::PlatformSurface ||
+       event->type() == QEvent::WindowDeactivate)) {
+    m_releaseGrip.reset();
+    update();
+  }
   switch (event->type()) {
   case QEvent::Leave:
     if (m_macFrame)
@@ -1429,6 +1541,11 @@ bool Viewer::event(QEvent *event)
 void Viewer::paintEvent(QPaintEvent *)
 {
   QPainter painter(this);
+  if (m_blank) {
+    painter.setCompositionMode(QPainter::CompositionMode_Source);
+    painter.fillRect(rect(), Qt::transparent);
+    return;
+  }
   if (m_macFrame) {
     painter.setCompositionMode(QPainter::CompositionMode_Source);
     painter.fillRect(rect(), Qt::transparent);
@@ -1442,6 +1559,12 @@ void Viewer::paintEvent(QPaintEvent *)
       paintWindowFrame(painter);
     else
       painter.drawImage(videoRect(), m_image);
+  }
+  // A split preview maps transparent. Bind that surface while the first
+  // keyframe is in flight. Only a real image can advance the paint serial,
+  // readiness or input witness below. The compositor and native readbacks
+  // remain mandatory even if this frame callback arrives before decode.
+  if (!m_image.isNull() || (provisionalWindowDrag() && m_macFrame && (m_sliceOffset != 0 || m_previewFrame))) {
     const auto wayland = readWaylandViewport(windowHandle());
     if (wayland &&
         (!m_waylandAssociation || !currentWaylandAssociation(windowHandle(), *wayland, *m_waylandAssociation))) {
@@ -1454,46 +1577,52 @@ void Viewer::paintEvent(QPaintEvent *)
                                              : std::nullopt)
                                       : associateWaylandWindow(windowHandle(), *wayland);
       if (provisionalWindowDrag() && m_waylandAssociation)
-        m_previewFrame = std::make_unique<WaylandPreviewFrame>(windowHandle(), *wayland);
+        m_previewFrame = std::make_unique<WaylandPreviewFrame>(windowHandle(), *wayland, [this] { notifyDragFrame(); });
     } else if (!wayland) {
       m_waylandAssociation.reset();
       m_previewFrame.reset();
     }
-    if (m_paintedGeometry != m_frameGeometry || m_paintedClient != size() || m_paintedImage != m_image.size() ||
-        m_paintedVideo != videoRect() || m_paintedDpr != devicePixelRatioF() || m_paintedWayland != wayland) {
-      if (m_waylandPaintRevision == UINT64_MAX)
-        m_viewportClosed = true;
-      else
-        ++m_waylandPaintRevision;
-      invalidateViewport();
-    }
-    if (wayland && (!m_paintedWayland || wayland->surface != m_paintedWayland->surface ||
-                    wayland->resource != m_paintedWayland->resource)) {
+    // A transparent first commit and the first frame on that same
+    // surface share an incarnation. Only the frame advances paint state.
+    if (wayland && (!m_mappedWayland || wayland->surface != m_mappedWayland->surface ||
+                    wayland->resource != m_mappedWayland->resource)) {
       if (m_waylandSurfaceIncarnation == std::numeric_limits<std::uint64_t>::max())
         m_viewportClosed = true;
       else
         ++m_waylandSurfaceIncarnation;
     }
-    m_paintedWayland = wayland;
-    m_paintedClient = size();
-    m_paintedImage = m_image.size();
-    m_paintedVideo = videoRect();
-    m_paintedDpr = devicePixelRatioF();
-    m_paintedGeometry = m_frameGeometry;
-    if (m_framePaintSerial == ((std::uint64_t{1} << 53) - 1))
-      m_viewportClosed = true;
-    else
-      ++m_framePaintSerial;
-    if (m_waitingRecoveryPaint && m_videoRecoveryFramePaintReady && m_paintedGeometry == m_geometry) {
-      // An actual Qt paint, rather than a backend submission or decode callback,
-      // is the first point at which this viewer can offer interaction again.
-      m_videoRecovering = false;
-      m_waitingRecoveryPaint = false;
-      m_videoRecoveryFramePaintReady = false;
-      m_videoRecoveryTimeout.stop();
+    m_mappedWayland = wayland;
+    if (!m_image.isNull()) {
+      if (m_paintedGeometry != m_frameGeometry || m_paintedClient != size() || m_paintedImage != m_image.size() ||
+          m_paintedVideo != videoRect() || m_paintedDpr != devicePixelRatioF() || m_paintedWayland != wayland) {
+        if (m_waylandPaintRevision == UINT64_MAX)
+          m_viewportClosed = true;
+        else
+          ++m_waylandPaintRevision;
+        invalidateViewport();
+      }
+      m_paintedWayland = wayland;
+      m_paintedClient = size();
+      m_paintedImage = m_image.size();
+      m_paintedVideo = videoRect();
+      m_paintedDpr = devicePixelRatioF();
+      m_paintedGeometry = m_frameGeometry;
+      if (m_framePaintSerial == ((std::uint64_t{1} << 53) - 1))
+        m_viewportClosed = true;
+      else
+        ++m_framePaintSerial;
+      if (m_waitingRecoveryPaint && m_videoRecoveryFramePaintReady && m_paintedGeometry == m_geometry) {
+        // An actual Qt paint, rather than a backend submission or decode callback,
+        // is the first point at which this viewer can offer interaction again.
+        m_videoRecovering = false;
+        m_waitingRecoveryPaint = false;
+        m_videoRecoveryFramePaintReady = false;
+        m_videoRecoveryTimeout.stop();
+      }
     }
   }
-  if (m_image.isNull() || !m_error.isEmpty()) {
+  if ((m_image.isNull() || !m_error.isEmpty()) &&
+      !(provisionalWindowDrag() && (m_sliceOffset != 0 || m_previewFrame))) {
     const QString text = m_error.isEmpty() ? QStringLiteral("Preparing Mac window…") : m_error;
     if (!m_image.isNull())
       painter.fillRect(rect(), QColor(17, 20, 24, 210));
@@ -1501,6 +1630,10 @@ void Viewer::paintEvent(QPaintEvent *)
     painter.drawText(rect().adjusted(16, 16, -16, -16), Qt::AlignCenter | Qt::TextWordWrap, text);
   }
   painter.end();
+  if (!m_image.isNull()) {
+    m_paintedOffset = m_sliceOffset;
+    notifyDragFrame();
+  }
   if (!m_image.isNull() && m_paintedGeometry == m_geometry && m_connected && !m_failed && !m_returned) {
     if (m_mediaMetrics && m_error.isEmpty() && m_metricImage && m_metricImage != m_metricPaintedImage) {
       m_metricPaintedImage = m_metricImage;
@@ -1517,6 +1650,8 @@ void Viewer::paintEvent(QPaintEvent *)
         if (!m_readySent && !m_image.isNull() && m_paintedGeometry == m_geometry && isVisible() &&
             send(MessageType::Ready, {{"geometry", jsonNumber(m_geometry)}})) {
           m_readySent = true;
+          if (provisionalWindowDrag())
+            windowDragDiagnostic("drag.viewer", "painted", "First provisional paint submitted");
           requestFocus();
         }
       });
@@ -1524,6 +1659,24 @@ void Viewer::paintEvent(QPaintEvent *)
       QTimer::singleShot(0, this, [this] { requestFocus(); });
     }
   }
+}
+
+void Viewer::notifyDragFrame()
+{
+  if (!onDragFrame || m_dragFramePending || !provisionalWindowDrag())
+    return;
+  // Leave both Qt paint and wl_callback dispatch before touching the
+  // controller. One wakeup reads the latest surface, never a saved serial.
+  m_dragFramePending = true;
+  QMetaObject::invokeMethod(
+      this,
+      [this] {
+        m_dragFramePending = false;
+        if (const auto wake = onDragFrame; wake && provisionalWindowDrag() && !m_failed && !m_returned && m_connected)
+          wake();
+      },
+      Qt::QueuedConnection
+  );
 }
 
 void Viewer::focusInEvent(QFocusEvent *event)
@@ -1544,9 +1697,9 @@ void Viewer::focusOutEvent(QFocusEvent *event)
 
 bool Viewer::acceptsLocalInput() const
 {
-  return familyInputAvailable() && m_connected && !m_failed && !m_returned && !m_waitingRecoveryPaint &&
-         !m_videoRecovering && !m_videoPaused && m_readySent && m_committed && m_localActive && !m_resizing &&
-         !isMinimized() && m_paintedGeometry == m_geometry;
+  return !m_coverTimer.isActive() && familyInputAvailable() && m_connected && !m_failed && !m_returned &&
+         !m_waitingRecoveryPaint && !m_videoRecovering && !m_videoPaused && m_readySent && m_committed &&
+         m_localActive && !m_resizing && !isMinimized() && m_paintedGeometry == m_geometry;
 }
 
 void Viewer::requestFocus()

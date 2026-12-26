@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
  */
 #include "Viewer.h"
+#include "WindowDragSplit.h"
 
 #include <QMouseEvent>
 #include <QPainter>
@@ -73,10 +74,80 @@ void Viewer::applyWindowFrame(const QJsonObject &metadata, QSizeF source, bool f
   m_macButtons = std::move(buttons);
 }
 
+void Viewer::coverReturnGrab(bool covered, bool ending, double offset)
+{
+  if (!(offset >= 0 && offset <= 1))
+    return;
+  if (!covered) {
+    if (m_coverTimer.isActive()) {
+      m_coverTimer.stop();
+      setDragSlice(0, {}, false);
+    }
+    return;
+  }
+  if (!canSliceDrag() || provisionalWindowDrag() || (ending && !m_coverTimer.isActive()))
+    return;
+  if (!m_coverTimer.isSingleShot()) {
+    m_coverTimer.setSingleShot(true);
+    connect(&m_coverTimer, &QTimer::timeout, this, [this] { setDragSlice(0, {}, false); });
+  }
+  // Mutter constrains the tail of the native grab just above the edge.
+  // Retain that same surface and native grab until the real end arrives.
+  m_coverTimer.start(ending ? 1500 : 350);
+  // The parked title bar is still part of the visible window. Slide it
+  // through the bottom at the same rate as the corresponding pixels on
+  // the Mac. On the actual grab end the compositor can relocate at once.
+  setDragSlice(ending ? 1 : offset, {}, !ending && offset == 1);
+}
+void Viewer::setDragSlice(double offset, std::optional<QPointF> grip, bool animate)
+{
+  if (!canSliceDrag() || !std::isfinite(offset) || std::abs(offset) > 1)
+    return;
+  if (grip && (!provisionalWindowDrag() || !(grip->x() >= 0 && grip->x() <= 1 && grip->y() >= 0 && grip->y() <= 1)))
+    return;
+  if (!m_releaseGrip && m_sliceTarget == offset && m_sliceGrip == grip && (animate || m_sliceOffset == offset))
+    return;
+  m_releaseGrip.reset();
+  m_sliceGrip = grip;
+  m_sliceTarget = offset;
+  if (!animate || std::abs(offset - m_sliceOffset) < .04) {
+    m_sliceTimer.stop();
+    m_sliceOffset = offset;
+    update();
+    return;
+  }
+  if (!m_sliceClock.isValid()) {
+    m_sliceTimer.setTimerType(Qt::PreciseTimer);
+    m_sliceTimer.setInterval(8);
+    connect(&m_sliceTimer, &QTimer::timeout, this, [this] {
+      const double elapsed = m_sliceClock.nsecsElapsed() / 1e9;
+      m_sliceClock.restart();
+      m_sliceOffset = WindowDragSplit::advance(m_sliceOffset, m_sliceTarget, elapsed);
+      if (m_sliceOffset == m_sliceTarget)
+        m_sliceTimer.stop();
+      update();
+    });
+  }
+  if (!m_sliceTimer.isActive()) {
+    m_sliceClock.start();
+    m_sliceTimer.start();
+  }
+}
+
+void Viewer::releaseDragSlice(const QRect &placed, QPoint pointer)
+{
+  if (!provisionalWindowDrag() || !canSliceDrag())
+    return;
+  setDragSlice(0);
+  m_releaseGrip = WindowDragSplit::dropGrip(placed, pointer);
+  update();
+}
+
 void Viewer::paintWindowFrame(QPainter &painter)
 {
   const auto video = videoRect();
   painter.save();
+  painter.translate(0, qRound(height() * m_sliceOffset));
   painter.translate(video.topLeft());
   painter.scale(video.width() / m_source.width(), video.height() / m_source.height());
   const QRectF source(QPointF(), m_source);
@@ -120,6 +191,22 @@ void Viewer::paintWindowFrame(QPainter &painter)
   outside.addRoundedRect(source, radius, radius);
   painter.setCompositionMode(QPainter::CompositionMode_Clear);
   painter.fillPath(outside, Qt::black);
+  if ((m_sliceGrip && provisionalWindowDrag()) || (m_releaseGrip && m_connected && !m_returned && !m_failed)) {
+    // A release can precede the cross-machine commit by several frames.
+    // Leave a passive cursor at the drop point until the native handover,
+    // even while the clipped surface is still sliding into place.
+    painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+    if (m_releaseGrip) {
+      painter.resetTransform();
+      painter.translate(m_releaseGrip->x() * width(), m_releaseGrip->y() * height());
+      painter.scale(video.width() / m_source.width(), video.height() / m_source.height());
+    } else {
+      painter.translate(m_sliceGrip->x() * m_source.width(), m_sliceGrip->y() * m_source.height());
+    }
+    painter.setPen(QPen(Qt::white, 1.25, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter.setBrush(Qt::black);
+    painter.drawPolygon(QPolygonF{{0, 0}, {0, 15}, {4, 11}, {7, 17}, {10, 16}, {7, 10}, {13, 10}});
+  }
   painter.restore();
 }
 

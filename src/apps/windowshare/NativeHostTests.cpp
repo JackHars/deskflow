@@ -1130,6 +1130,48 @@ int main(int argc, char **argv)
         !native::NativeTitlebarObservation::begin(10383, {malformed.x, 0}),
         "Non-finite press cannot query a native titlebar"
     );
+    {
+      using Read = native::ReturnReadback;
+      unsigned observations = 0;
+      auto current = [] { return true; };
+      check(
+          native::verifyWindowReturn(current, [&] { return ++observations == 1 ? Read::Busy : Read::Match; }) &&
+              observations == 2,
+          "A transient AX timeout lost the verified return"
+      );
+      observations = 0;
+      check(
+          !native::verifyWindowReturn(
+              current,
+              [&] {
+                ++observations;
+                return Read::Busy;
+              }
+          ) && observations == 2,
+          "An unresponsive native window could stall or commit the drop"
+      );
+      observations = 0;
+      check(
+          !native::verifyWindowReturn(current, [&] { return ++observations == 1 ? Read::Rejected : Read::Match; }) &&
+              observations == 1,
+          "A mismatched native window received a second chance"
+      );
+      for (auto result : {Read::Busy, Read::Match}) {
+        bool valid = true;
+        observations = 0;
+        check(
+            !native::verifyWindowReturn(
+                [&] { return valid; },
+                [&] {
+                  valid = false;
+                  ++observations;
+                  return result;
+                }
+            ) && observations == 1,
+            "Revoked authority survived a return observation"
+        );
+      }
+    }
     const deskflow::windowshare::Rect initial{400, 137, 640, 368};
     const deskflow::windowshare::Rect axDuringDrag{400, 138, 640, 368};
     const deskflow::windowshare::Rect cgDuringDrag{402, 143, 640, 368};

@@ -23,6 +23,13 @@ struct HoldingRelocationWindow
   std::uint64_t geometry = 0, producedGeometry = 0;
   Rect frame;
 };
+// Calculated only after re-reading the exact visible source following
+// the journal write. A move to a larger display needs no resize request.
+struct HoldingPlacement
+{
+  Rect destination;
+  bool resize;
+};
 struct HoldingRelocationAccess
 {
   using WindowCompletion = std::function<void(std::optional<HoldingRelocationWindow>)>;
@@ -33,7 +40,7 @@ struct HoldingRelocationAccess
   std::function<void(WindowCompletion)> observeWindow;
   std::function<std::optional<HoldingResizeDisplay>()> display;
   std::function<bool()> persist;
-  std::function<void(Rect, std::function<void(bool)>)> place;
+  std::function<void(HoldingPlacement, std::function<void(bool)>)> place;
 };
 struct HoldingRelocationResult
 {
@@ -122,7 +129,9 @@ inline void relocateHoldingWindow(
         finish({Status::Restore, {}, "before-placement"});
         return;
       }
-      access.place(fitInside(before->frame, display->bounds), [=](bool placed) {
+      const auto destination = fitInside(prepared->frame, display->bounds);
+      const auto resize = destination.width != prepared->frame.width || destination.height != prepared->frame.height;
+      access.place({destination, resize}, [=](bool placed) {
         if (!*once || *stage != 2)
           return;
         ++*stage;

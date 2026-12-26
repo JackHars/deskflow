@@ -833,7 +833,19 @@ bool testLocalInputExactImage(const QByteArray &image, QString *error) noexcept
 struct LocalInputPeerTrust::Impl
 {
   LocalInputRole role;
-  Pin root, self, peer;
+  Pin root;
+  // A direct Core bundle has exactly one executable for the root and
+  // Core roles. Keep one identity for it. A GUI bundle has two distinct
+  // nested roles, each with its own mandatory CodeResources seal.
+  std::optional<Pin> nestedSelf, nestedPeer;
+  const Pin &self() const
+  {
+    return nestedSelf ? *nestedSelf : root;
+  }
+  const Pin &peer() const
+  {
+    return nestedPeer ? *nestedPeer : root;
+  }
   std::vector<Process> ancestry;
   QString infoPath, resourcesPath;
   QByteArray infoBytes, resourceBytes;
@@ -843,10 +855,14 @@ struct LocalInputPeerTrust::Impl
     for (const auto &item : ancestry)
       require(process(item.identity.pid) == item, "Live packaged bundle ancestry changed");
     checkRunning(ancestry.back(), root);
-    checkRunning(ancestry.front(), self);
+    checkRunning(ancestry.front(), self());
+    // Validate each distinct code object with a fresh Security framework
+    // object on every pass, including both sides of the live peer check.
+    if (nestedSelf)
+      checkStatic(*nestedSelf);
+    if (nestedPeer)
+      checkStatic(*nestedPeer);
     checkStatic(root);
-    checkStatic(self);
-    checkStatic(peer);
     require(
         readFile(infoPath, maximumResources) == infoBytes && readFile(resourcesPath, maximumResources) == resourceBytes,
         "Pinned packaged resource bytes changed"
@@ -911,22 +927,24 @@ std::unique_ptr<LocalInputPeerTrust> LocalInputPeerTrust::forPackagedPeer(LocalI
     sealedSlot(directory, 1, result->infoBytes);     // CSSLOT_INFOSLOT
     sealedSlot(directory, 3, result->resourceBytes); // CSSLOT_RESOURCEDIR
     const auto resources = plist(result->resourceBytes);
-    const auto rolePin = [&](const QString &name) {
+    const auto rolePin = [&](const QString &name) -> std::optional<Pin> {
       const auto path = canonical(macos.filePath(name));
-      auto value = pin(path == result->root.executable ? bundle : path);
+      if (path == result->root.executable) {
+        require(name == mainName, "Fixed role aliases another bundle executable");
+        return std::nullopt; // Already pinned and bound to the sealed CFBundleExecutable.
+      }
+      auto value = pin(path);
       require(value.executable == path, "Fixed role resolves to a different executable");
-      if (path != result->root.executable)
-        require(
-            value.hash == nestedHash(resources.value, name),
-            "Fixed role differs from the bundle's exact nested-code seal"
-        );
+      require(
+          value.hash == nestedHash(resources.value, name), "Fixed role differs from the bundle's exact nested-code seal"
+      );
       return value;
     };
-    result->self = rolePin(selfName);
-    result->peer = rolePin(peerName);
+    result->nestedSelf = rolePin(selfName);
+    result->nestedPeer = rolePin(peerName);
     if (expectedPeer == LocalInputRole::Core)
       require(
-          self.parent > 1 && process(self.parent).executable == result->peer.executable,
+          self.parent > 1 && process(self.parent).executable == result->peer().executable,
           "Window host was not launched directly by its fixed packaged core"
       );
     result->verifyPackage();
@@ -939,7 +957,7 @@ std::unique_ptr<LocalInputPeerTrust> LocalInputPeerTrust::forPackagedPeer(LocalI
 }
 QString LocalInputPeerTrust::executable() const
 {
-  return m_impl->peer.executable;
+  return m_impl->peer().executable;
 }
 bool LocalInputPeerTrust::verify(LocalInputProcess expected) const
 {
@@ -954,7 +972,7 @@ bool LocalInputPeerTrust::verify(LocalInputProcess expected) const
           "Packaged core is not this host's live parent"
       );
     m_impl->verifyPackage();
-    checkRunning(before, m_impl->peer);
+    checkRunning(before, m_impl->peer());
     m_impl->verifyPackage();
     require(process(expected.pid) == before, "Packaged peer changed during verification");
     return true;
@@ -985,13 +1003,14 @@ LocalInputPeerTrust::inspectRestrictedLibraryAdmission(LocalInputProcess expecte
     const auto anchor = moduleFacts(m_impl->ancestry.back(), m_impl->root);
     const auto team = anchor.teamIdentifier.value_or(std::string{});
     requireModulePolicy(anchor, team);
-    requireModulePolicy(moduleFacts(m_impl->ancestry.front(), m_impl->self), team);
-    requireModulePolicy(moduleFacts(before, m_impl->peer), team);
+    requireModulePolicy(moduleFacts(m_impl->ancestry.front(), m_impl->self()), team);
+    requireModulePolicy(moduleFacts(before, m_impl->peer()), team);
     m_impl->verifyPackage();
     require(process(expected.pid) == before, "Packaged peer changed during library-admission inspection");
     return LocalInputRestrictedLibraryAdmissionSnapshot(
-        m_impl->ancestry.front().identity, expected, m_impl->ancestry.back().identity, m_impl->role, m_impl->self.hash,
-        m_impl->peer.hash, m_impl->root.hash, QString::fromStdString(team), started, std::chrono::steady_clock::now()
+        m_impl->ancestry.front().identity, expected, m_impl->ancestry.back().identity, m_impl->role,
+        m_impl->self().hash, m_impl->peer().hash, m_impl->root.hash, QString::fromStdString(team), started,
+        std::chrono::steady_clock::now()
     );
   } catch (const std::exception &failure) {
     if (error)
@@ -1027,7 +1046,7 @@ LocalInputPeerTrust::inspectExactPermittedLibraries(LocalInputProcess expected, 
     require(manifest.team == before->teamIdentifier(), "Exact-library manifest differs from the anchored Team");
     requireExactConstraint(rootImage, m_impl->root.hash, manifest);
     std::set<QString> checked{m_impl->root.executable};
-    for (const auto *pin : {&m_impl->self, &m_impl->peer}) {
+    for (const auto *pin : {&m_impl->self(), &m_impl->peer()}) {
       if (checked.insert(pin->executable).second)
         requireExactConstraint(readFile(pin->executable, maximumExecutable), pin->hash, manifest);
     }

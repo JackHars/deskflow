@@ -46,6 +46,23 @@ QJsonObject windowDragPreviewJson(const WindowDragPreviewCommand &);
 QJsonObject windowDragPreviewJson(const WindowDragPreviewReply &);
 WindowDragPreviewCommand parseWindowDragPreviewCommand(const QJsonObject &);
 WindowDragPreviewReply parseWindowDragPreviewReply(const QJsonObject &);
+inline bool peerSupportsWindowDragSplit(const QJsonObject &hello)
+{
+  return hello.value("capabilities").toArray().contains(QStringLiteral("window-drag-split-v1"));
+}
+inline bool peerSupportsDragSurface(const QJsonObject &hello)
+{
+  return peerSupportsWindowDragSplit(hello) &&
+         hello.value("capabilities").toArray().contains(QStringLiteral("window-drag-surface-v1"));
+}
+inline QJsonArray windowDragSplitCapabilities(QJsonArray capabilities, bool enabled, bool surface = false)
+{
+  if (enabled)
+    capabilities.append(QStringLiteral("window-drag-split-v1"));
+  if (enabled && surface)
+    capabilities.append(QStringLiteral("window-drag-surface-v1"));
+  return capabilities;
+}
 inline bool peerSupportsWindowDragMotion(const QJsonObject &hello)
 {
   return hello.value("capabilities").toArray().contains(QStringLiteral("window-drag-motion-v1"));

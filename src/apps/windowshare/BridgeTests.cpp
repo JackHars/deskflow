@@ -42,6 +42,7 @@ std::function<void()> nativeConstructObserver, nativeReleaseObserver, nativeRest
 bool nativeResumeSucceeds = true;
 bool nativeReturnAvailable = false, nativeReturnWitness = false, nativeReturnSucceeds = true;
 unsigned nativeReturnCommits = 0, nativeReturnInspections = 0;
+NativeHost::ReturnFrameCallback pendingReturnInspection;
 std::optional<Rect> nativeReturnDestination;
 struct ClipboardFixtureData
 {
@@ -110,7 +111,7 @@ void NativeHost::exportWindow(std::uint32_t id)
 {
   exportedWindows.push_back(id);
 }
-void NativeHost::observeWindowPointer(const LocalWindowPointer &)
+void NativeHost::observeWindowPointer(const LocalWindowPointer &, bool)
 {
 }
 std::optional<Owner> NativeHost::prepareWindowDrag(const WindowDragBinding &binding)
@@ -140,7 +141,15 @@ std::optional<Rect> NativeHost::windowReturnFrame(Owner owner, std::uint64_t geo
   ++nativeReturnInspections;
   if (!nativeReturnAvailable || owner != Owner{91, 2} || geometry != 1)
     return {};
-  return Rect{std::round(point.x - anchor.x * 640), std::round(point.y - anchor.y * 480), 640, 480};
+  return Rect{std::round(point.x - anchor.x * 640), std::max(0., std::round(point.y - anchor.y * 480)), 640, 480};
+}
+bool NativeHost::inspectWindowReturn(Owner owner, std::uint64_t geometry, Point, Point, ReturnFrameCallback done) const
+{
+  if (pendingReturnInspection || !nativeReturnAvailable || owner != Owner{91, 2} || geometry != 1)
+    return false;
+  ++nativeReturnInspections;
+  pendingReturnInspection = std::move(done);
+  return true;
 }
 bool NativeHost::windowReturnPreviewCurrent(std::uintptr_t, Rect)
 {
@@ -156,6 +165,13 @@ bool NativeHost::returnWindowDrag(Owner owner, std::uint64_t geometry, Rect fram
   if (result && onClosed)
     onClosed(owner.session);
   return result;
+}
+bool NativeHost::prepareDragSlice(const WindowDragBinding &)
+{
+  return false;
+}
+void NativeHost::showDragSlice(const WindowDragBinding &, double, bool, double)
+{
 }
 void NativeHost::cancelWindowDrag(const WindowDragBinding &)
 {
@@ -339,6 +355,24 @@ struct ChannelTestAccess
 namespace {
 struct BridgeTestAccess
 {
+  static void allowBlankSurface(Bridge &bridge)
+  {
+    bridge.m_established = true;
+    bridge.m_surfaceCapable = true;
+  }
+  static Viewer *prepareBlankSurface(Bridge &bridge)
+  {
+    bridge.prepareBlankSurface();
+    return bridge.m_blankSurface.get();
+  }
+  static void expireBlankSurface(Bridge &bridge)
+  {
+    bridge.m_blankTimeout.start(20);
+  }
+  static int blankInterval(Bridge &bridge)
+  {
+    return bridge.m_blankTimeout.interval();
+  }
   static void families(Bridge &bridge)
   {
     bridge.m_familyCapable = true;
@@ -480,6 +514,25 @@ struct BridgeTestAccess
     bridge.m_windowDragMoveCapable = bridge.m_windowDragMotionCapable = true;
     bridge.m_hostMetadata[91]["windowId"] = 812;
     bridge.m_hostMetadata[91]["phase"] = "remote";
+  }
+  static void splitFixture(Bridge &host)
+  {
+    returnFixture(host);
+    host.m_splitCapable = true;
+    host.m_crossings[91] = {{0, 0, 1440, 900}, {0, 0, 1440, 960}, 1};
+    auto &metadata = host.m_hostMetadata.at(91);
+    metadata["windowDrag"] = 11;
+    metadata["pixelWidth"] = 800;
+    metadata["pixelHeight"] = 600;
+    fixture::addMacControls(metadata);
+  }
+  static Viewer *approach(Bridge &bridge)
+  {
+    return bridge.m_approach ? bridge.m_approach->preview.data() : nullptr;
+  }
+  static double approachOffset(const Bridge &bridge)
+  {
+    return bridge.m_approach ? bridge.m_approach->offset : -1;
   }
   static Viewer *returnPreview(Bridge &bridge)
   {
@@ -761,6 +814,41 @@ void boundedPresentation()
   check(
       jsonBytes(wire).size() < maxControlPayload && source["title"].toString() == longTitle,
       "Metadata wire bounds changed source identity or exceeded the budget"
+  );
+}
+
+void blankSurfaceLifetime()
+{
+  Bridge bridge(false, Identity{QSslCertificate{}, QSslKey{}}, QByteArray(32, '\0'), QString{}, 0, 0, false);
+  const auto refused = [&](const QJsonObject &hint, std::uint64_t epoch = 0) {
+    try {
+      BridgeTestAccess::receive(bridge, {MessageType::WindowDrag, 0, epoch, 1, jsonBytes(hint)});
+    } catch (const std::runtime_error &) {
+      return true;
+    }
+    return false;
+  };
+  const QJsonObject hint{{"kind", "prepare-surface"}};
+  check(refused(hint) && !BridgeTestAccess::prepareBlankSurface(bridge), "Unnegotiated hint prepared a surface");
+  BridgeTestAccess::allowBlankSurface(bridge);
+  check(
+      refused(hint, 2) && refused({{"kind", "prepare-surface"}, {"title", "unexpected"}}) &&
+          refused({{"kind", "unknown"}}),
+      "Malformed surface hint was accepted"
+  );
+  QPointer<Viewer> blank = BridgeTestAccess::prepareBlankSurface(bridge);
+  check(
+      blank && BridgeTestAccess::count(bridge) == 0 && BridgeTestAccess::blankInterval(bridge) == 650,
+      "Preparation acquired a session or had no bounded lifetime"
+  );
+  BridgeTestAccess::expireBlankSurface(bridge);
+  check(
+      BridgeTestAccess::prepareBlankSurface(bridge) == blank && BridgeTestAccess::blankInterval(bridge) == 20,
+      "A second hint renewed or replaced the blank surface"
+  );
+  check(
+      waitUntil([&] { return !blank; }) && !BridgeTestAccess::prepareBlankSurface(bridge),
+      "An abandoned surface persisted or skipped the cooldown"
   );
 }
 
@@ -1861,6 +1949,180 @@ void topDragGrip(const Identity &hostIdentity, const Identity &viewerIdentity)
     nativeGripAvailable = false;
   }
 }
+void windowReturnApproach(const Identity &hostIdentity, const Identity &viewerIdentity)
+{
+  QVector<QJsonObject> covers;
+  KeyboardFixture fixture(hostIdentity, viewerIdentity);
+  auto &host = fixture.host;
+  BridgeTestAccess::splitFixture(host);
+  // The offscreen platform has no Mutter grab. Inspect the actual TLS
+  // messages at the receiver, outside the native Wayland dispatcher.
+  auto *channel = BridgeTestAccess::channel(fixture.viewer);
+  const auto receive = channel->onPacket;
+  channel->onPacket = [receive, &covers](const Packet &packet) {
+    if (packet.type != MessageType::WindowDrag)
+      return receive(packet);
+    const auto object = parseObject(packet);
+    check(
+        packet.session == 91 && packet.epoch == 2 && object.value("kind") == QJsonValue("return-cover") &&
+            integer(object, "surface") == 4 && integer(object, "grab") == 7 && integer(object, "geometry") == 1,
+        "Tail update did not name the retained native grab"
+    );
+    covers.append(object);
+  };
+  nativeReturnAvailable = true;
+  nativeReturnWitness = false;
+  nativeReturnCommits = 0;
+  const auto peer = host.authenticatedPeerObservation();
+  check(peer.has_value(), "Missing return approach peer");
+  const WindowDragBinding binding{17,  peer->ticket().incarnation(), 9, 3, 211, 1000, 812,
+                                  516, WindowDragDirection::Return};
+  const LocalWindowPointer down{LocalWindowPointer::Kind::Down, 3, 211, 1000, 0, 0, 1, 516, 300, 892};
+  host.observeWindowPointer(down);
+  const WindowDragMove move{
+      1,
+      4,
+      5,
+      {QStringLiteral("org.deskflow.window.") + QString(64, 'a'),
+       7,
+       1,
+       GnomeWindowDragEvent::Phase::Begin,
+       300,
+       892,
+       {20, 880, 640, 480},
+       false}
+  };
+  check(
+      BridgeTestAccess::channel(fixture.viewer)->send(MessageType::WindowDrag, windowDragMoveJson(move), 91, 2),
+      "Native return approach was not sent"
+  );
+  check(waitUntil([&] { return BridgeTestAccess::approach(host) != nullptr; }), "No passive return surface");
+  QPointer<Viewer> preview = BridgeTestAccess::approach(host);
+  check(
+      preview->canSliceDrag() && preview->windowFlags().testFlag(Qt::WindowTransparentForInput) &&
+          preview->testAttribute(Qt::WA_ShowWithoutActivating),
+      "Return approach was not a passive window slice"
+  );
+  const LocalWindowMove observed{LocalWindowMove::Phase::Begin,
+                                 812,
+                                 5,
+                                 91,
+                                 2,
+                                 1,
+                                 7,
+                                 1,
+                                 peer->ticket().fingerprint(),
+                                 300,
+                                 892,
+                                 {20, 880, 640, 480}};
+  LocalWindowMoveProgress progress{5, 3, 211, 212, 300, 944};
+  host.returnProgress(observed, progress);
+  check(BridgeTestAccess::approachOffset(host) == 0, "Unpainted return accepted a tail position");
+  BridgeTestAccess::frame(host, 91, 2, deskflow::windowshare::fixture::retinaFrame());
+  check(waitUntil([&] { return preview && preview->firstFramePainted(); }), "Passive return did not paint");
+  auto other = observed;
+  ++other.sequence;
+  host.returnProgress(other, progress);
+  other = observed;
+  other.peer[0] ^= 1;
+  host.returnProgress(other, progress);
+  host.returnProgress(observed, {5, 3, 210, 212, 300, 944});
+  host.returnProgress(observed, {4, 3, 211, 212, 300, 944});
+  check(BridgeTestAccess::approachOffset(host) == 0, "Unrelated motion moved the parked strip");
+  host.returnProgress(observed, progress);
+  const auto offset = BridgeTestAccess::approachOffset(host);
+  check(qRound(offset * 480) == 52, "The lower strip lost its original title bar grip");
+  progress.y = 950;
+  host.returnProgress(observed, progress);
+  check(
+      BridgeTestAccess::approachOffset(host) == offset && !BridgeTestAccess::returnPreview(host) &&
+          !nativeReturnCommits,
+      "Repeated presentation sample moved or promoted the window"
+  );
+  check(waitUntil([&] { return BridgeTestAccess::approachOffset(host) == 0; }), "Expired tail stayed on screen");
+  check(
+      covers.size() == 1 && covers.first().value("covered").toBool() &&
+          covers.first().value("offset").toDouble() == offset,
+      "The native peer did not receive exactly one matching tail update"
+  );
+  ++progress.sequence;
+  host.returnProgress(observed, progress);
+  check(qRound(BridgeTestAccess::approachOffset(host) * 480) == 58, "Fresh progress after expiry stalled");
+  LocalWindowDrag command;
+  command.kind = LocalWindowDrag::Kind::Begin;
+  command.returnOffer = 5;
+  command.sequence = 214;
+  command.destinationX = 300;
+  command.destinationY = 3; // The first sample can overshoot the exact edge.
+  const auto beforePromotion = nativeReturnInspections;
+  const auto beforePromotionPaint = preview->framePaintSerial();
+  check(
+      host.prepareWindowDrag(binding, command) && !BridgeTestAccess::approach(host) &&
+          BridgeTestAccess::returnPreview(host) == preview,
+      "Matching return started a second decoder"
+  );
+  unsigned ready = 0;
+  host.onWindowDragPreview = [&](const auto &, const auto &) { ++ready; };
+  nativeReturnWitness = true;
+  check(
+      waitUntil([&] { return bool(pendingReturnInspection); }) && nativeReturnInspections == beforePromotion + 1,
+      "The already painted approach blocked on a duplicate synchronous source read"
+  );
+  QCoreApplication::processEvents();
+  BridgeTestAccess::returnTick(host, binding);
+  check(
+      !ready && !nativeReturnCommits && nativeReturnInspections == beforePromotion + 1,
+      "A promoted surface acknowledged itself without the fresh source observation"
+  );
+  std::exchange(pendingReturnInspection, {})(Rect{20, 0, 640, 480});
+  if (!ready) {
+    // The fixture can complete a source read faster than the compositor
+    // paints the final piece of the title bar. Keep this next inspection
+    // in flight until the corrected surface has actually been painted.
+    check(
+        waitUntil([&] {
+          return pendingReturnInspection && preview && preview->dragSliceSettled() &&
+                 preview->framePaintSerial() > beforePromotionPaint;
+        }),
+        "The promoted preview failed to finish painting during a fresh inspection"
+    );
+    check(!ready && !nativeReturnCommits, "Paint alone acknowledged the corrected frame");
+    std::exchange(pendingReturnInspection, {})(Rect{20, 0, 640, 480});
+  }
+  check(
+      ready == 1 && preview && preview->dragSliceSettled() && preview->framePaintSerial() > beforePromotionPaint,
+      "The promoted preview was acknowledged without a settled, fresh paint"
+  );
+  command.kind = LocalWindowDrag::Kind::Motion;
+  ++command.sequence;
+  command.destinationY += 30;
+  host.moveWindowDrag(binding, command);
+  BridgeTestAccess::returnTick(host, binding);
+  check(bool(pendingReturnInspection), "Motion inspection was not deferred");
+  const auto before = preview->pos();
+  const auto reads = nativeReturnInspections;
+  for (int i = 0; i != 6; ++i) {
+    ++command.sequence;
+    command.destinationY += 3;
+    host.moveWindowDrag(binding, command);
+    BridgeTestAccess::returnTick(host, binding);
+  }
+  const auto moved = preview->pos();
+  check(
+      moved.y() == before.y() + 18 && reads == nativeReturnInspections,
+      "A native read blocked the preview or queued more reads"
+  );
+  std::exchange(pendingReturnInspection, {})(Rect{20, 30, 640, 480});
+  check(ready == 1 && preview->pos() == moved, "A superseded inspection moved or acknowledged the preview");
+  check(waitUntil([&] { return bool(pendingReturnInspection); }), "No fresh inspection after a stale result");
+  host.cancelWindowDrag(binding);
+  std::exchange(pendingReturnInspection, {})(std::nullopt);
+  check(
+      !BridgeTestAccess::returnPreview(host) && !nativeReturnCommits && ready == 1,
+      "A cancelled return gained ownership"
+  );
+  nativeReturnAvailable = false;
+}
 void windowReturnLifecycle(const Identity &hostIdentity, const Identity &viewerIdentity)
 {
   // The Qt paint and TLS connection are real; native source/WindowServer
@@ -1962,6 +2224,14 @@ void windowReturnLifecycle(const Identity &hostIdentity, const Identity &viewerI
     }
     check(inspections == nativeReturnInspections, "Raw motion backlog could stall the native return");
     check(waitUntil([&] { return ready == 2; }), "Moved return preview was not repainted and acknowledged");
+    const auto lastPaint = preview->framePaintSerial();
+    if (!fault) {
+      // A continuous drag may release between two polls. Its last point
+      // still needs its own fresh paint before the source can be restored.
+      ++command.sequence;
+      command.destinationY += 30;
+      host.moveWindowDrag(binding, command);
+    }
     command.kind = LocalWindowDrag::Kind::Drop;
     command.releaseSequence = 240;
     command.releaseTime = 2000;
@@ -1997,7 +2267,8 @@ void windowReturnLifecycle(const Identity &hostIdentity, const Identity &viewerI
     );
     if (!fault) {
       check(
-          nativeReturnDestination && nativeReturnDestination->x == 220 && nativeReturnDestination->y == 188,
+          nativeReturnDestination && nativeReturnDestination->x == 220 && nativeReturnDestination->y == 218 &&
+              preview && preview->framePaintSerial() > lastPaint,
           "Return lost the titlebar grip at the final destination"
       );
       host.finishWindowDrag(binding);
@@ -3109,6 +3380,7 @@ int main(int argc, char **argv)
     }
     QTextStream(stdout) << "TLS backend: " << QSslSocket::activeBackend() << "; Qt " << qVersion() << '\n';
     boundedPresentation();
+    blankSurfaceLifetime();
     delayedViewerCleanup();
     attachedViewerLifetime();
     destroyedFamilyMember();
@@ -3136,6 +3408,7 @@ int main(int argc, char **argv)
     fullInputLegacyNegotiation(hostIdentity, viewerIdentity);
     windowDragPreparationBinding(hostIdentity, viewerIdentity);
     topDragGrip(hostIdentity, viewerIdentity);
+    windowReturnApproach(hostIdentity, viewerIdentity);
     windowReturnLifecycle(hostIdentity, viewerIdentity);
     keyboardReservation(hostIdentity, viewerIdentity);
     keyboardReservationInvalidation(hostIdentity, viewerIdentity);

@@ -26,6 +26,12 @@ public:
   ~WindowDragWatcher() override;
   void receive(const GnomeWindowDragEvent &);
   void stop();
+  bool moving(std::uint64_t grab, std::uint64_t surface, std::uint64_t geometry) const
+  {
+    const auto &active = m_gate.current();
+    return !m_stopped && m_enabled && active && active->native.grab == grab && active->surface == surface &&
+           active->geometry == geometry;
+  }
 
 private:
   void poll();

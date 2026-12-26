@@ -232,22 +232,39 @@ int dropChild(QCoreApplication &app, int descriptor, const QString &mode)
   const auto ticket = *issuer.issue(pin(2));
   std::unique_ptr<LocalWindowDragHost> coordinator;
   const bool returning = mode.startsWith("drop-return");
-  const bool preparing = mode.startsWith("drop-preparing");
+  const bool bottom = mode == "drop-return-bottom";
+  const bool preparing = bottom || mode.startsWith("drop-preparing");
   const bool top = mode.contains("-top");
-  const bool clamped = mode == "drop-preparing-clamped-top";
+  const bool clamped = mode.startsWith("drop-preparing-clamped-top");
   const bool queued = mode.contains("-queued");
   const std::uint64_t moveSequence = queued ? 14 : preparing ? 13 : 3;
   const auto targetX = (clamped ? 930 : top ? 940 : 130) + (queued ? 5 : 0);
-  const auto targetY = top ? -96 : preparing ? 312 : 302;
+  const auto targetY = bottom ? -25 : top ? -96 : preparing ? 312 : 302;
   bool initialReady = false, preparationSuperseded = false;
-  int prepared = 0, dropped = 0, finished = 0, cancelled = 0;
+  int prepared = 0, dropped = 0, finished = 0, cancelled = 0, approaches = 0;
   LocalWindowDragHost::Providers providers;
+  bool earlyGripRead = false;
   if (top)
-    providers.topGrip = [](const WindowDragBinding &) { return 42; };
+    providers.topGrip = [&](const WindowDragBinding &) { return mode.endsWith("-disagree") ? 43 : 42; };
+  if (clamped)
+    providers.earlyGrip = [&](const WindowDragBinding &) {
+      check(!prepared && !earlyGripRead, "Native top grip was requested outside the initial preparation");
+      earlyGripRead = true;
+      return 42;
+    };
   providers.admission = [] { return true; };
   providers.connection = [&] { return AuthenticatedPeerObservationTestAccess::create(ticket); };
+  providers.approach = [&](const LocalWindowMove &move, const LocalWindowMoveProgress &progress) {
+    check(
+        bottom && !prepared && move.offer == progress.offer && move.session == 9 && progress.pressSequence == 1 &&
+            progress.sequence == 2 && progress.x == -100 && progress.y == 794 && !channel->lease(),
+        "Routed return progress lacked its original press or altered authority"
+    );
+    ++approaches;
+  };
   providers.prepare = [&](const WindowDragBinding &binding, const LocalWindowDrag &command) {
     ++prepared;
+    check(earlyGripRead == clamped, "Early grip lost its exact opt-in");
     check(
         (binding.direction == WindowDragDirection::Return) == returning && bool(command.returnOffer) == returning,
         "Drag direction must match independent native move offer"
@@ -272,7 +289,9 @@ int dropChild(QCoreApplication &app, int descriptor, const QString &mode)
           command.destinationX == (clamped ? 900
                                    : top   ? 910
                                            : 100) &&
-              command.destinationY == (top ? -81 : 297),
+              command.destinationY == (bottom ? -40
+                                       : top  ? -81
+                                              : 297),
           "Readiness forwards the latest mapped position and preserves pressure at a clamped top edge"
       );
       coordinator->ready(binding, command.sequence);
@@ -333,8 +352,9 @@ int dropChild(QCoreApplication &app, int descriptor, const QString &mode)
   QTimer::singleShot(3500, &app, &QCoreApplication::quit);
   app.exec();
   coordinator->stop();
+  check(approaches == int(bottom), "Only one exact routed approach should reach the preview");
   check(!preparationSuperseded, "Continuous movement superseded the pending initial preview");
-  const bool success = mode == "drop-normal" || mode == "drop-server-first" || mode == "drop-return" ||
+  const bool success = bottom || mode == "drop-normal" || mode == "drop-server-first" || mode == "drop-return" ||
                        mode == "drop-return-native-first" || mode == "drop-preparing" || mode.endsWith("-top") ||
                        mode == "drop-preparing-queued" || mode == "drop-preparing-queued-untranslated";
   check(
@@ -365,17 +385,23 @@ void dropScenario(const QString &mode)
   check(until([&] { return channel->authenticated(); }), "Drop handshake authenticates both processes");
   Source source;
   const bool returning = mode.startsWith("drop-return");
-  const bool preparing = mode.startsWith("drop-preparing");
+  const bool bottom = mode == "drop-return-bottom";
+  const bool preparing = bottom || mode.startsWith("drop-preparing");
   const bool top = mode.contains("-top");
-  const bool clamped = mode == "drop-preparing-clamped-top";
+  const bool clamped = mode.startsWith("drop-preparing-clamped-top");
   const bool queued = mode.contains("-queued");
   const bool postArmLocal = mode == "drop-preparing-post-arm-local";
   const bool abortPreparation =
-      preparing && mode != "drop-preparing" && !mode.endsWith("-top") && !queued && !postArmLocal;
+      preparing && !bottom && mode != "drop-preparing" && !mode.endsWith("-top") && !queued && !postArmLocal;
   const std::uint64_t moveSequence = queued ? 14 : preparing ? 13 : 3;
   const auto targetX = (clamped ? 930 : top ? 940 : 130) + (queued ? 5 : 0);
-  const auto targetY = top ? -96 : preparing ? 312 : 302;
+  const auto targetY = bottom ? -25 : top ? -96 : preparing ? 312 : 302;
   source.edge.returning = returning;
+  if (bottom) {
+    source.edge.side = WindowDragEdgeSide::Bottom;
+    source.edge.sourceY = 799;
+    source.edge.destinationY = -50;
+  }
   if (top) {
     source.edge.side = WindowDragEdgeSide::Top;
     source.edge.destination.y = -950;
@@ -392,15 +418,20 @@ void dropScenario(const QString &mode)
   check(
       source.stream.push({source.stream.epoch().id(), 2, 200, 0, OriginalInputMotion{1, 0, 0}}), "Boundary raw motion"
   );
-  gate.observe(source.stream.pop()->record);
+  const auto boundaryInput = source.stream.pop();
+  gate.observe(boundaryInput->record);
   bool armed = false, admitted = true, topPrepared = false;
+  bool returnObserved = false, returnPrepared = false;
   int armAttempts = 0;
   std::optional<OriginalInputCaptured> queuedNative;
   LocalWindowDragCore *owner = nullptr;
   LocalWindowDragCore core(
       *channel, policy(),
       LocalWindowDragCore::Providers{
-          [&] { return admitted; },
+          [&] {
+            returnPrepared |= returnObserved;
+            return admitted;
+          },
           [&](OriginalInputStamp press) -> std::optional<OriginalInputStamp> {
             ++armAttempts;
             check(topPrepared == top, "Only an outbound top drag prepares a native grip before readiness");
@@ -448,6 +479,12 @@ void dropScenario(const QString &mode)
   };
   auto pointer = down();
   pointer.captureEpoch = source.stream.epoch().id();
+  bool offered = false;
+  const auto moved = channel->onWindowMove;
+  channel->onWindowMove = [&](const auto &value) {
+    offered = true;
+    moved(value);
+  };
   if (returning) {
     pointer.window = 0; // No Ubuntu window identity is fabricated in the Mac annotation.
     core.capture(*source.capturedDown);
@@ -464,8 +501,9 @@ void dropScenario(const QString &mode)
     core.routed({source.capturedDown->input, downRoute, std::make_shared<std::atomic_bool>(false)});
   }
   check(channel->sendWindowPointer(pointer), "Original down is observed before edge");
-  core.observe(source.candidate());
-  if (preparing) {
+  if (!bottom)
+    core.observe(source.candidate());
+  if (preparing && !bottom) {
     // Do not pump the parent's event loop until these positions have all
     // arrived: readiness must make progress while the user keeps dragging.
     for (std::uint64_t sequence = 3; sequence <= 12; ++sequence) {
@@ -520,6 +558,38 @@ void dropScenario(const QString &mode)
     const auto observed = remotePointers.pop(OriginalPointerJoin::Clock::now() + OriginalPointerJoin::budget);
     check(observed && !observed->annotation && observed->window() == 0, "Remote press fabricated a Mac annotation");
     core.pointer(*observed);
+    if (bottom) {
+      check(until([&] { return offered; }), "Host must observe the native grab first");
+      const auto saved = qgetenv("DESKFLOW_WINDOWSHARE_LOCAL_DRAG_PATCH");
+      qputenv("DESKFLOW_WINDOWSHARE_LOCAL_DRAG_PATCH", "1");
+      OriginalInputRouteDecision motion;
+      motion.stamp = {pointer.captureEpoch, 2, 1};
+      motion.kind = OriginalInputRouteKind::Motion;
+      motion.outcome = OriginalInputRouteOutcome::Dispatched;
+      motion.server = 7;
+      motion.recipient = 12;
+      motion.ticket = source.edge.peer;
+      motion.pointKnown = true;
+      motion.x = -100;
+      motion.y = 794;
+      core.routed({*boundaryInput, motion, std::make_shared<std::atomic_bool>(false)});
+      motion.recipient = 11;
+      core.routed({*boundaryInput, motion, std::make_shared<std::atomic_bool>(false)});
+      if (saved.isNull())
+        qunsetenv("DESKFLOW_WINDOWSHARE_LOCAL_DRAG_PATCH");
+      else
+        qputenv("DESKFLOW_WINDOWSHARE_LOCAL_DRAG_PATCH", saved);
+      check(!armed && !box->read(), "A display sample initiated a handoff");
+      core.observe(source.candidate());
+      returnObserved = true;
+      check(until([&] { return returnPrepared; }) && !armed, "Return must be pending before native pressure");
+      for (std::uint64_t sequence = 3; sequence <= 12; ++sequence) {
+        OriginalInputRecord move{source.stream.epoch().id(), sequence, 200 + sequence, 0, OriginalInputMotion{0, 1, 0}};
+        check(source.stream.push(move) && !gate.observe(move), "Return stays native until its matching paint");
+        position->store(sequence);
+        core.capture({*source.stream.pop(), {{move.epoch, sequence, 0}, 1, false}});
+      }
+    }
   }
   check(until([&] { return armed || process.state() == QProcess::NotRunning; }), "Preview readiness terminates");
   if (!armed)
@@ -743,6 +813,7 @@ int main(int argc, char **argv)
          {"drop-preparing",
           "drop-preparing-top",
           "drop-preparing-clamped-top",
+          "drop-preparing-clamped-top-disagree",
           "drop-preparing-top-reverse",
           "drop-preparing-top-mismatch",
           "drop-preparing-queued",
@@ -769,6 +840,7 @@ int main(int argc, char **argv)
           "drop-native-denied",
           "drop-no-commit",
           "drop-return",
+          "drop-return-bottom",
           "drop-return-native-first",
           "drop-return-no-native-up",
           "drop-return-native-cancel",

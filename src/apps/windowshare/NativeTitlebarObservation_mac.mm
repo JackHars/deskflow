@@ -7,6 +7,7 @@
 #include "NativeWindowIdentity_mac.h"
 
 #include <ApplicationServices/ApplicationServices.h>
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <libproc.h>
@@ -27,31 +28,51 @@ template <typename T> struct Owned
   Owned(const Owned &) = delete;
   Owned &operator=(const Owned &) = delete;
 };
-CFTypeRef attr(AXUIElementRef element, CFStringRef name)
+// Request related attributes in one AX transaction. Apart from avoiding a
+// round trip per field, this limits the chance of combining a position and
+// size from different steps of a native drag. An incomplete read fails closed.
+class Attributes
 {
-  CFTypeRef result = nullptr;
-  if (AXUIElementCopyAttributeValue(element, name, &result) != kAXErrorSuccess)
-    return nullptr;
-  return result;
-}
-bool attributeEquals(AXUIElementRef element, CFStringRef name, CFTypeRef expected)
-{
-  const Owned<CFTypeRef> value(attr(element, name));
-  return value.value && CFEqual(value.value, expected);
-}
-std::optional<Rect> frame(AXUIElementRef window)
-{
-  const Owned<CFTypeRef> p(attr(window, kAXPositionAttribute)), s(attr(window, kAXSizeAttribute));
-  CGPoint point;
-  CGSize size;
-  if (!p.value || !s.value || CFGetTypeID(p.value) != AXValueGetTypeID() ||
-      CFGetTypeID(s.value) != AXValueGetTypeID() ||
-      !AXValueGetValue(static_cast<AXValueRef>(p.value), kAXValueTypeCGPoint, &point) ||
-      !AXValueGetValue(static_cast<AXValueRef>(s.value), kAXValueTypeCGSize, &size))
-    return std::nullopt;
-  Rect result{point.x, point.y, size.width, size.height};
-  return result.valid() ? std::optional(result) : std::nullopt;
-}
+public:
+  template <std::size_t Count> Attributes(AXUIElementRef element, const CFTypeRef (&keys)[Count])
+  {
+    CFTypeRef fields[Count];
+    std::copy_n(keys, Count, fields);
+    const Owned<CFArrayRef> names(CFArrayCreate(nullptr, fields, Count, &kCFTypeArrayCallBacks));
+    if (names.value &&
+        AXUIElementCopyMultipleAttributeValues(
+            element, names.value, kAXCopyMultipleAttributeOptionStopOnError, &m_values.value
+        ) == kAXErrorSuccess &&
+        m_values.value && CFArrayGetCount(m_values.value) == static_cast<CFIndex>(Count))
+      m_count = CFArrayGetCount(m_values.value);
+  }
+  CFTypeRef get(CFIndex index) const
+  {
+    return index >= 0 && index < m_count ? CFArrayGetValueAtIndex(m_values.value, index) : nullptr;
+  }
+  bool equals(CFIndex index, CFTypeRef value) const
+  {
+    const auto field = get(index);
+    return field && CFEqual(field, value);
+  }
+  std::optional<Rect> frame() const
+  {
+    const auto position = get(0), extent = get(1);
+    CGPoint point;
+    CGSize size;
+    if (!position || !extent || CFGetTypeID(position) != AXValueGetTypeID() ||
+        CFGetTypeID(extent) != AXValueGetTypeID() ||
+        !AXValueGetValue(static_cast<AXValueRef>(position), kAXValueTypeCGPoint, &point) ||
+        !AXValueGetValue(static_cast<AXValueRef>(extent), kAXValueTypeCGSize, &size))
+      return std::nullopt;
+    Rect result{point.x, point.y, size.width, size.height};
+    return result.valid() ? std::optional(result) : std::nullopt;
+  }
+
+private:
+  Owned<CFArrayRef> m_values;
+  CFIndex m_count = 0;
+};
 std::uint64_t birth(pid_t process)
 {
   proc_bsdinfo info{};
@@ -107,13 +128,20 @@ NativeTitlebarObservation::NativeTitlebarObservation() : m_impl(std::make_unique
 {
 }
 NativeTitlebarObservation::~NativeTitlebarObservation() = default;
+AXUIElementRef NativeTitlebarObservation::copyRetainedWindow() const noexcept
+{
+  if (!m_impl->live || !m_impl->window.value)
+    return nullptr;
+  return static_cast<AXUIElementRef>(CFRetain(m_impl->window.value));
+}
 bool NativeTitlebarObservation::matchesNativeWindow(AXUIElementRef window) const noexcept
 {
   return m_impl->live && window && m_impl->window.value && CFEqual(m_impl->window.value, window);
 }
 
-std::unique_ptr<NativeTitlebarObservation>
-NativeTitlebarObservation::begin(std::uint32_t window, Point press, QString *diagnostic)
+std::unique_ptr<NativeTitlebarObservation> NativeTitlebarObservation::begin(
+    std::uint32_t window, Point press, QString *diagnostic, const std::function<void()> &lookupMetadata
+)
 {
   const auto fail = [&](const char *reason) -> std::unique_ptr<NativeTitlebarObservation> {
     if (diagnostic)
@@ -128,15 +156,25 @@ NativeTitlebarObservation::begin(std::uint32_t window, Point press, QString *dia
   const auto processBirth = birth(native->process);
   if (!processBirth)
     return fail("Cannot retain native process birth");
+  // A newly opened application's first AX reply can take a long time.
+  // Overlap that with a catalogue lookup only. No frame, encoder or stream
+  // can be requested until this function returns an exact title-bar match.
+  if (lookupMetadata && press.y < native->bounds.y + 82)
+    lookupMetadata();
   auto result = std::unique_ptr<NativeTitlebarObservation>(new NativeTitlebarObservation);
   result->m_impl->window.value = copyExactAXWindow(native->process, window);
   const auto ax = result->m_impl->window.value;
-  if (!ax || !attributeEquals(ax, kAXRoleAttribute, kAXWindowRole) ||
-      !attributeEquals(ax, kAXSubroleAttribute, kAXStandardWindowSubrole) ||
-      !attributeEquals(ax, kAXMinimizedAttribute, kCFBooleanFalse))
+  if (!ax)
+    return fail("Exact AX window unavailable");
+  const Attributes initialValues(
+      ax, {kAXPositionAttribute, kAXSizeAttribute, kAXRoleAttribute, kAXSubroleAttribute, kAXMinimizedAttribute,
+           kAXTitleUIElementAttribute}
+  );
+  if (!initialValues.equals(2, kAXWindowRole) || !initialValues.equals(3, kAXStandardWindowSubrole) ||
+      !initialValues.equals(4, kCFBooleanFalse))
     return fail("Exact standard non-minimized AX window unavailable");
   AXUIElementSetMessagingTimeout(ax, 0.05f);
-  const auto initial = frame(ax);
+  const auto initial = initialValues.frame();
   if (!initial || !sameFrame(*initial, native->bounds))
     return fail("AX and WindowServer frames disagree at the press");
   const Owned<AXUIElementRef> app(AXUIElementCreateApplication(native->process));
@@ -150,11 +188,11 @@ NativeTitlebarObservation::begin(std::uint32_t window, Point press, QString *dia
   if (hitResult != kAXErrorSuccess || !hit.value || axWindowId(hit.value, hitWindow) != kAXErrorSuccess ||
       hitWindow != window)
     return fail("AX hit does not identify the event's exact native window");
-  const Owned<CFTypeRef> titleValue(attr(ax, kAXTitleUIElementAttribute));
-  if (!titleValue.value || CFGetTypeID(titleValue.value) != AXUIElementGetTypeID())
+  const auto titleValue = initialValues.get(5);
+  if (!titleValue || CFGetTypeID(titleValue) != AXUIElementGetTypeID())
     return fail("Native titlebar has no exact title UI element");
-  const auto title = static_cast<AXUIElementRef>(titleValue.value);
-  const auto titleFrame = frame(title);
+  const auto title = static_cast<AXUIElementRef>(titleValue);
+  const auto titleFrame = Attributes(title, {kAXPositionAttribute, kAXSizeAttribute}).frame();
   if (!titleFrame || titleFrame->y < initial->y || titleFrame->y + titleFrame->height > initial->y + 80 ||
       press.y < initial->y || press.y >= titleFrame->y + titleFrame->height + 2)
     return fail("Event point is outside the native titlebar band");
@@ -183,7 +221,8 @@ std::optional<NativeTitlebarObservation::Snapshot> NativeTitlebarObservation::re
     return fail(QStringLiteral("Native titlebar observation already retired"));
   const auto &saved = impl.initial;
   const auto current = nativeWindow(saved.window);
-  const auto actual = frame(impl.window.value);
+  const Attributes live(impl.window.value, {kAXPositionAttribute, kAXSizeAttribute, kAXMinimizedAttribute});
+  const auto actual = live.frame();
   CGWindowID id = 0;
   if (!AXIsProcessTrusted())
     return fail(QStringLiteral("Accessibility permission lost"));
@@ -197,7 +236,7 @@ std::optional<NativeTitlebarObservation::Snapshot> NativeTitlebarObservation::re
     return fail(QStringLiteral("Retained AX native window identity changed"));
   if (!sameNativeTitlebarExtent(saved.initial, *actual, current->bounds))
     return fail(QStringLiteral("Native window size changed"));
-  if (!attributeEquals(impl.window.value, kAXMinimizedAttribute, kCFBooleanFalse))
+  if (!live.equals(2, kCFBooleanFalse))
     return fail(QStringLiteral("Retained AX window minimized or unavailable"));
   auto result = saved;
   result.current = current->bounds;

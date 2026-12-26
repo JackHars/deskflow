@@ -47,7 +47,7 @@ void NativeHost::refresh()
 void NativeHost::exportWindow(std::uint32_t)
 {
 }
-void NativeHost::observeWindowPointer(const LocalWindowPointer &)
+void NativeHost::observeWindowPointer(const LocalWindowPointer &, bool)
 {
 }
 std::optional<Owner> NativeHost::prepareWindowDrag(const WindowDragBinding &)
@@ -70,6 +70,10 @@ std::optional<Rect> NativeHost::windowReturnFrame(Owner, std::uint64_t, Point, P
 {
   return {};
 }
+bool NativeHost::inspectWindowReturn(Owner, std::uint64_t, Point, Point, ReturnFrameCallback) const
+{
+  return false;
+}
 bool NativeHost::windowReturnPreviewCurrent(std::uintptr_t, Rect)
 {
   return false;
@@ -77,6 +81,13 @@ bool NativeHost::windowReturnPreviewCurrent(std::uintptr_t, Rect)
 bool NativeHost::returnWindowDrag(Owner, std::uint64_t, Rect)
 {
   return false;
+}
+bool NativeHost::prepareDragSlice(const WindowDragBinding &)
+{
+  return false;
+}
+void NativeHost::showDragSlice(const WindowDragBinding &, double, bool, double)
+{
 }
 void NativeHost::cancelWindowDrag(const WindowDragBinding &)
 {

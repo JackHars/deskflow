@@ -284,7 +284,10 @@ std::optional<WaylandWindowAssociation> associateWaylandWindow(
 #endif
 }
 
-WaylandPreviewFrame::WaylandPreviewFrame(QWindow *window, const WaylandViewportGeometry &expected)
+WaylandPreviewFrame::WaylandPreviewFrame(
+    QWindow *window, const WaylandViewportGeometry &expected, std::function<void()> notify
+)
+    : m_notify(std::move(notify))
 {
 #ifdef WINDOWSHARE_SUPPORTED_QT_WAYLAND
   if (readWaylandViewport(window) != std::optional(expected))
@@ -299,6 +302,8 @@ WaylandPreviewFrame::WaylandPreviewFrame(QWindow *window, const WaylandViewportG
       return;
     wl_callback_destroy(std::exchange(frame->m_callback, nullptr));
     frame->m_ready = true;
+    if (const auto notify = std::move(frame->m_notify))
+      notify();
   }};
   m_callback = wl_surface_frame(surface);
   if (m_callback && wl_callback_add_listener(m_callback, &listener, this) != 0)

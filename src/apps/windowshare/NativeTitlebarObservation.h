@@ -7,6 +7,7 @@
 #include "Core.h"
 #include <ApplicationServices/ApplicationServices.h>
 #include <QString>
+#include <functional>
 #include <memory>
 
 namespace deskflow::windowshare::native {
@@ -18,8 +19,9 @@ namespace deskflow::windowshare::native {
 class NativeTitlebarObservation final
 {
 public:
-  static std::unique_ptr<NativeTitlebarObservation>
-  begin(std::uint32_t window, Point press, QString *diagnostic = nullptr);
+  static std::unique_ptr<NativeTitlebarObservation> begin(
+      std::uint32_t window, Point press, QString *diagnostic = nullptr, const std::function<void()> &lookupMetadata = {}
+  );
   ~NativeTitlebarObservation();
   NativeTitlebarObservation(const NativeTitlebarObservation &) = delete;
   NativeTitlebarObservation &operator=(const NativeTitlebarObservation &) = delete;
@@ -35,6 +37,9 @@ public:
   // failure retires this observation permanently, even if an ID is later reused.
   std::optional<Snapshot> read(QString *diagnostic = nullptr);
   bool matchesNativeWindow(AXUIElementRef window) const noexcept;
+  // Retain the originally hit AX object, without a second scan of an
+  // application's window list. The caller must revalidate with read().
+  AXUIElementRef copyRetainedWindow() const noexcept CF_RETURNS_RETAINED;
 
 private:
   NativeTitlebarObservation();

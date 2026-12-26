@@ -49,7 +49,7 @@ public:
   // after wake/activation plus exact durable restoration. Emergency return is
   // terminal for this host instance; explicit new host startup re-enables it.
   void exportWindow(std::uint32_t windowId);
-  void observeWindowPointer(const LocalWindowPointer &pointer);
+  void observeWindowPointer(const LocalWindowPointer &pointer, bool splitPreview = false);
   // Private local coordinator only. The coordinator retains the joined real
   // press, titlebar eligibility and configured edge. These calls never post a
   // button event. Ready from the network can only acknowledge the preview;
@@ -61,12 +61,23 @@ public:
   // Keep the original native grip under the local cursor while Core routes
   // held motion above the menu bar. Does not post any event or change a button.
   bool retainTopWindowGrip(const WindowDragBinding &binding);
+#ifdef __APPLE__
+  std::optional<std::int32_t> earlyTopWindowGripY(const WindowDragBinding &binding) const;
+  static void maskReturnCursor(QObject *preview);
+  static int allowReturnMenuStrip(std::uintptr_t contentView, Rect workFrame, int physicalTop);
+#endif
+  bool prepareDragSlice(const WindowDragBinding &binding);
+  void showDragSlice(const WindowDragBinding &binding, double visible, bool dropping, double lateral = 0);
   bool releaseWindowDrag(const WindowDragBinding &binding, const WindowDragRelease &release);
   void cancelWindowDrag(const WindowDragBinding &binding);
   // Return preparation is read-only. The exact retained remote source and
   // unchanged physical layout determine the candidate frame. The preview
   // witness accepts only a live content view owned by this Cocoa process.
   std::optional<Rect> windowReturnFrame(Owner, std::uint64_t geometry, Point pointer, Point anchor) const;
+  // One bounded, read-only inspection at a time. A motion sample may be
+  // superseded or cancelled while the native owner is answering.
+  using ReturnFrameCallback = std::function<void(std::optional<Rect>)>;
+  bool inspectWindowReturn(Owner, std::uint64_t geometry, Point pointer, Point anchor, ReturnFrameCallback) const;
   static bool windowReturnPreviewCurrent(std::uintptr_t contentView, Rect frame);
   bool returnWindowDrag(Owner, std::uint64_t geometry, Rect frame);
   void ready(std::uint64_t session, std::uint64_t epoch, std::uint64_t paintedGeometry);
@@ -116,6 +127,8 @@ public:
   // a CGEvent window annotation cannot prove AppKit key dispatch after a switch.
   // A stale binding cannot release or replace a newer native owner.
   void revokeOriginalInput(const KeyboardRouteBinding &binding);
+  // Local verified approach only. Deliberately carries no window data.
+  std::function<void()> onTopApproach;
   std::function<void(QVector<Candidate>)> onCatalog;
   std::function<void(std::uint64_t, std::uint64_t, QJsonObject)> onOpened;
   std::function<void(std::uint64_t, std::uint64_t, std::uint64_t, QByteArray)> onFrame;

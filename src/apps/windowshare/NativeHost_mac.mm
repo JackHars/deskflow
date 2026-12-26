@@ -10,6 +10,7 @@
 #include "NativeAssociatedWindow.h"
 #include "NativeAttributeBatch_mac.h"
 #include "NativeCaptureTiming.h"
+#include "NativeDragSlice_mac.h"
 #include "NativeHost.h"
 #include "NativeHostLifecycle.h"
 #include "NativeInputScheduling_mac.h"
@@ -59,6 +60,7 @@
 #include <deque>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <future>
 #include <libproc.h>
 #include <map>
 #include <mutex>
@@ -593,6 +595,7 @@ qint64 launchTime(pid_t pid)
 enum class IdentityDetail
 {
   Full,
+  Title,
   Authority
 };
 std::optional<WindowIdentity> identityFromInfo(CGWindowID id, NSDictionary *info, IdentityDetail detail)
@@ -611,9 +614,10 @@ std::optional<WindowIdentity> identityFromInfo(CGWindowID id, NSDictionary *info
   result.frame = rect(frame);
   result.onScreen = [info[(__bridge NSString *)kCGWindowIsOnscreen] boolValue];
   result.launch = launchTime(result.pid);
+  if (detail != IdentityDetail::Authority)
+    result.title = string(info[(__bridge NSString *)kCGWindowName]);
   if (detail == IdentityDetail::Full) {
     const SlowOperationDiagnostic timing("Host", "native.application-metadata");
-    result.title = string(info[(__bridge NSString *)kCGWindowName]);
     result.bundle = string([NSRunningApplication runningApplicationWithProcessIdentifier:result.pid].bundleIdentifier);
   }
   return result.frame.valid() && result.launch > 0 ? std::optional(result) : std::nullopt;
@@ -863,6 +867,73 @@ bool setBounds(
   return verified;
 }
 
+// Drag-back requires the exact frame. Keep manual recovery's more permissive
+// placement policy separate. A busy AX server can time out on a *successful*
+// move. Re-query the same element without repeating any of the writes.
+bool placeReturnedWindow(
+    AXUIElementRef window, const WindowIdentity &expected, Rect desired, const std::function<bool()> &admitted
+)
+{
+  const auto owned = [&] {
+    CGWindowID id = 0;
+    return admitted() && launchTime(expected.pid) == expected.launch && axWindowId(window, id) == kAXErrorSuccess &&
+           id == expected.id && admitted();
+  };
+  if (!owned() || !requestBounds(window, desired, admitted, "source.restore-place"))
+    return false;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+  const bool ok = verifyWindowReturn(
+      [&] {
+        return std::chrono::steady_clock::now() < until && admitted() && launchTime(expected.pid) == expected.launch &&
+               std::chrono::steady_clock::now() < until;
+      },
+      [&] {
+        AXError frameError = kAXErrorSuccess, minimizedError = kAXErrorSuccess;
+        const auto actual = bounds(window, "source.restore-place.readback", &frameError);
+        CF<CFTypeRef> minimized(
+            attribute(window, kAXMinimizedAttribute, "source.restore-place.readback.minimized", &minimizedError)
+        );
+        CGWindowID id = 0;
+        const auto idError = axWindowId(window, id);
+        // WindowServer may still report the old display until the next
+        // composition. Check its owner, but use the app's fresh AX readback
+        // for placement, as we do when restoring an ordinary export.
+        const auto live = identity(expected.id);
+        const bool owner = live && live->pid == expected.pid && live->launch == expected.launch;
+        const bool positioned = actual && sameGeometry(*actual, desired);
+        const bool unminimized = minimized && CFEqual(minimized.get(), kCFBooleanFalse);
+        lifecycleDiagnostic(
+            "Host", "source.restore-place.verify", "observed", "Read back the same recipient after placement",
+            {{"owner", owner},
+             {"axIdError", int(idError)},
+             {"axIdMatches", id == expected.id},
+             {"axFrameMatches", positioned},
+             {"unminimized", unminimized},
+             {"composited", live && live->onScreen},
+             {"compositorFrameMatches", live && sameGeometry(live->frame, desired)}}
+        );
+        if (!owner || (idError == kAXErrorSuccess && id != expected.id))
+          return ReturnReadback::Rejected;
+        for (const auto error : {frameError, minimizedError, idError})
+          if (error != kAXErrorSuccess && error != kAXErrorCannotComplete)
+            return ReturnReadback::Rejected;
+        if ((minimized && !unminimized) || (actual && !positioned))
+          return ReturnReadback::Rejected;
+        if (frameError == kAXErrorCannotComplete || minimizedError == kAXErrorCannotComplete ||
+            idError == kAXErrorCannotComplete) {
+          windowDragDiagnostic("drag.return-readback", "busy", "The native app has not answered a position check");
+          return ReturnReadback::Busy;
+        }
+        return positioned && unminimized ? ReturnReadback::Match : ReturnReadback::Rejected;
+      }
+  );
+  lifecycleDiagnostic(
+      "Host", "source.restore-place", ok ? "completed" : "failed", "Checked the exact returned window and frame",
+      {{"verified", ok}}
+  );
+  return ok;
+}
+
 // The source application's AX bridge may be busy just after a move. Observe
 // the retained window before writing, then return to the main event loop. Only
 // a fresh AX + WindowServer agreement can complete the two-second transaction.
@@ -918,11 +989,14 @@ public:
     );
     m_verification.changed();
   }
-  void start()
+  void start(bool resize)
   {
     NativePlacementVerification::AsyncPreparations steps;
-    steps.emplace_back([this](auto complete) { placeAttribute(kAXMinimizedAttribute, "unminimize", complete); });
-    steps.emplace_back([this](auto complete) { placeAttribute(kAXSizeAttribute, "resize", complete); });
+    // Both preflight reads require an unminimized source. Do not
+    // rewrite unchanged attributes or resurrect a newly minimized app.
+    // Every actual write and the final readback retain their own checks.
+    if (resize)
+      steps.emplace_back([this](auto complete) { placeAttribute(kAXSizeAttribute, "resize", complete); });
     steps.emplace_back([this](auto complete) { placeAttribute(kAXPositionAttribute, "move", complete); });
     m_verification.prepareAsyncAfter(
         [this](NativePlacementVerification::PreparationCompletion complete) {
@@ -1091,8 +1165,7 @@ private:
           : name == kAXSizeAttribute   ? AXValueCreate(kAXValueTypeCGSize, &size)
                                        : nullptr
       );
-      CFTypeRef nativeValue = name == kAXMinimizedAttribute ? static_cast<CFTypeRef>(kCFBooleanFalse) : value.get();
-      if (!nativeValue) {
+      if (!value) {
         complete(false);
         return;
       }
@@ -1101,7 +1174,7 @@ private:
         return;
       }
       lifecycleDiagnostic("Host", step, "started", "Write native window attribute");
-      const auto status = AXUIElementSetAttributeValue(self->m_window.get(), name, nativeValue);
+      const auto status = AXUIElementSetAttributeValue(self->m_window.get(), name, value.get());
       lifecycleDiagnostic("Host", step, "observed", "Native attribute write returned", {{"axError", int(status)}});
       // A write is never retried and is not proof of placement. Yield while
       // freshly checking its exact identity, permissions and display again.
@@ -1253,6 +1326,14 @@ struct Capture final : std::enable_shared_from_this<Capture>
   bool lowLatency = false;
   CMTime lastKeyframeRequest = kCMTimeInvalid;
   std::atomic<bool> hardware{false};
+  std::weak_ptr<DragWindowPixels> dragPixels; // capture serial queue only
+  // Keep at most the latest independent frame in memory while approaching.
+  // Deliver is fenced even if a receiver is attached during the native join.
+  std::atomic<bool> staging{false};
+  // A one-shot window sample may accelerate presentation while an
+  // SCStream is starting, but can never stand in for live capture.
+  std::atomic<bool> waitingForStream{false};
+  std::optional<EncodedFrame> staged; // mutex, shared with the VT callback
   CaptureTimeline timeline;
   dispatch_queue_t queue = dispatch_queue_create("org.deskflow.windowshare.capture", DISPATCH_QUEUE_SERIAL);
 
@@ -1304,7 +1385,14 @@ struct Capture final : std::enable_shared_from_this<Capture>
   void deliver(QByteArray bytes, bool keyframe, std::uint64_t revision, std::uint64_t submittedGeneration)
   {
     std::lock_guard lock(mutex);
-    if (!receiver || stopped || !acceptingFrames || revision != geometry || submittedGeneration != generation)
+    if (stopped || !acceptingFrames || revision != geometry || submittedGeneration != generation)
+      return;
+    if (staging) {
+      if (keyframe && !bytes.isEmpty() && std::size_t(bytes.size()) <= maxPayload)
+        staged = EncodedFrame{std::move(bytes), revision, submittedGeneration};
+      return;
+    }
+    if (!receiver)
       return;
     if (pending.size() >= 4 || pendingBytes + std::size_t(bytes.size()) > maxPayload) {
       ++generation;
@@ -1352,6 +1440,7 @@ struct Capture final : std::enable_shared_from_this<Capture>
       std::lock_guard lock(mutex);
       stopped = true;
       receiver = nullptr;
+      staged.reset();
       pending.clear();
       pendingBytes = 0;
     }
@@ -1715,7 +1804,7 @@ bool modifier(CGKeyCode code)
   if (status.integerValue == SCFrameStatusIdle) {
     capture->lastSample = QDateTime::currentMSecsSinceEpoch();
     // A requested keyframe must also be produced for an idle/static app window.
-    if (capture->forceKeyframe && capture->lastImage)
+    if (!capture->staging && capture->forceKeyframe && capture->lastImage)
       deskflow::windowshare::native::encodeImage(capture, capture->lastImage, true);
     return;
   }
@@ -1725,9 +1814,21 @@ bool modifier(CGKeyCode code)
   auto image = CMSampleBufferGetImageBuffer(sample);
   if (!image)
     return;
+  if (capture->staging) {
+    // Do not queue up a GOP during an approach. A single self-contained
+    // frame can be used immediately after the normal drag admission.
+    if (capture->inFlight)
+      return;
+    capture->forceKeyframe = true;
+  }
   deskflow::windowshare::native::encodeImage(
       capture, image, false, CMSampleBufferGetPresentationTimeStamp(sample), CMSampleBufferGetDuration(sample)
   );
+  if (capture->lastImage == image && capture->lastImageGeometry == capture->geometry) {
+    capture->waitingForStream = false;
+    if (auto pixels = capture->dragPixels.lock())
+      pixels->update(image);
+  }
 }
 @end
 
@@ -1788,6 +1889,7 @@ struct NativeHost::Impl
     std::shared_ptr<NativeSourceTransaction> sourceTransaction = std::make_shared<NativeSourceTransaction>();
     std::shared_ptr<WindowDragTransaction> windowDrag;
     std::optional<LocalWindowPointer> dragRealRelease;
+    std::unique_ptr<NativeDragSlice> dragSlice;
     QPointF dragAnchor;
     QPointF pointer;
     std::map<std::uint32_t, std::pair<std::int64_t, int>> buttons;
@@ -1849,6 +1951,8 @@ struct NativeHost::Impl
   WindowButtonRenderer windowButtons;
   std::map<std::uint64_t, std::unique_ptr<Entry>> entries;
   std::map<CGWindowID, SCWindow *> catalog;
+  SCRunningApplication *captureHost = nil;
+  NSArray<SCDisplay *> *captureOutputs = nil; // Metadata only, rechecked against the current physical layout.
   bool familiesEnabled = false;
   std::uint64_t familyRelation = 0;
   // Snapshot taken before any new export. A disconnection/hotplug/scale change
@@ -1858,6 +1962,31 @@ struct NativeHost::Impl
   std::shared_ptr<NativeTitlebarObservation> titlebar;
   std::optional<LocalWindowPointer> titlebarPress;
   SCWindow *titlebarShareable = nil;
+  // A title-bar press may prepare resources, never start a stream or publish
+  // a frame. The QObject owner alone can claim them after the native join.
+  struct DormantCapture
+  {
+    SCWindow *source = nil;
+    DFWindowStream *delegate = nil;
+    SCStreamConfiguration *configuration = nil;
+    SCStream *stream = nil; // Only read after the build group has completed.
+    dispatch_group_t build = dispatch_group_create();
+    std::shared_ptr<Capture> capture = std::make_shared<Capture>();
+    std::atomic<bool> claimed{false};
+    bool primed = false, overlapRequested = false, preparedSurface = false;
+    ~DormantCapture()
+    {
+      if (!claimed) {
+        capture->shutdown();
+        if (primed)
+          [stream stopCaptureWithCompletionHandler:^(NSError *) {}];
+      }
+    }
+  };
+  std::shared_ptr<DormantCapture> dormant;
+  std::unique_ptr<NativeDragSlice> pinnedSlice; // Local only until the native edge join.
+  bool followPinnedGrip = false;
+  dispatch_group_t warming = dispatch_group_create();
   bool resolvingTitlebar = false;
   std::uint64_t titlebarObservationRevision = 0;
   WindowDragTransaction::Clock::time_point titlebarDeadline;
@@ -1878,6 +2007,9 @@ struct NativeHost::Impl
   // This read-only watchdog can revoke exports but never authorizes input.
   // Its finished observation should not expire behind queued frame work.
   AsyncNativeInspection<EnvironmentObservation, 250, Qt::HighEventPriority> environmentInspection;
+  using ReturnOutputs = std::vector<PhysicalOutputSignature>;
+  AsyncNativeInspection<ReturnOutputs, 250> returnInspection;
+  bool readReturnFrame(Owner, std::uint64_t, Point, Point, bool asynchronous, ReturnFrameCallback);
   bool originalCleanupFailed = false;
   std::map<std::pair<std::uint64_t, std::uint32_t>, KeyPress> keys;
   QTimer timer;
@@ -1960,6 +2092,7 @@ struct NativeHost::Impl
     lifecycle->signal(NativeHostLifecycle::Event::Shutdown);
     destroying = true;
     environmentInspection.cancel();
+    returnInspection.cancel();
     inputWatchdog.reset();
     clipboardTimer.stop();
     clipboardMonitor->setEnabled(false);
@@ -3680,52 +3813,300 @@ struct NativeHost::Impl
     return window.windowLayer == 0 && window.owningApplication && window.owningApplication.processID != getpid() &&
            window.frame.size.width >= 32 && window.frame.size.height >= 32;
   }
-  // The picker snapshot predates windows opened after the peer connected.
-  // Look up just the verified titlebar's capture handle while the native drag
-  // is still local. Never publish a new picker catalog or start capture here.
-  void resolveTitlebar()
+  // While approaching, read only the overlap already hidden by the
+  // verified rising window. The top rows wait for the real pinned frame.
+  // A sideways move or changed output discards the unmatched region.
+  std::unique_ptr<NativeDragSlice> sliceFor(SCWindow *source, const Rect &r, bool approaching)
   {
-    if (resolvingTitlebar || !titlebarPress || !titlebar || destroying || !lifecycle->admission() ||
-        WindowDragTransaction::Clock::now() >= titlebarDeadline || catalog.contains(titlebarPress->window) ||
-        !CGPreflightScreenCaptureAccess())
+    if (!source || !titlebarOutputs || !r.valid() || r.width > 4096 || r.height > 2160)
+      return {};
+    const QRect current(qRound(r.x), qRound(r.y), qRound(r.width), qRound(r.height));
+    for (const auto &output : *titlebarOutputs) {
+      const auto &b = output.bounds;
+      const QRect physical(qRound(b.x), qRound(b.y), qRound(b.width), qRound(b.height));
+      if (!physical.contains(current) || current.y() - physical.y() > (approaching ? 170 : 100))
+        continue;
+      QRect frame = current;
+      if (approaching) {
+        bool located = false;
+        for (NSScreen *screen in NSScreen.screens) {
+          if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] != output.displayId)
+            continue;
+          const auto visible = returnWorkArea(b, rect(screen.frame), rect(screen.visibleFrame));
+          if (visible && qRound(visible->y) <= current.y()) {
+            frame.moveTop(qRound(visible->y));
+            located = true;
+          }
+          break;
+        }
+        if (!located || !physical.contains(frame))
+          return {};
+      }
+      const auto area = physical.intersected(frame.adjusted(-18, 0, 18, 24));
+      for (SCDisplay *display in captureOutputs) {
+        if (display.displayID != output.displayId ||
+            !CGRectEqualToRect(display.frame, CGRectMake(b.x, b.y, b.width, b.height)))
+          continue;
+        if (current != frame) {
+          if (pinnedSlice || !dormant || dormant->overlapRequested)
+            return {};
+          const auto tail = WindowDragSplit::coveredTail(area, physical.intersected(current.adjusted(-18, 0, 18, 24)));
+          if (tail.isEmpty())
+            return {};
+          dormant->overlapRequested = true;
+          return std::make_unique<NativeDragSlice>(source, display, area, frame, tail);
+        }
+        if (pinnedSlice && pinnedSlice->matches(source, display, area, current)) {
+          pinnedSlice->seal(source, display, captureHost);
+          return std::move(pinnedSlice);
+        }
+        pinnedSlice.reset();
+        return std::make_unique<NativeDragSlice>(source, display, area, current);
+      }
+    }
+    return {};
+  }
+  static void connectWindowPixels(const std::shared_ptr<Capture> &capture, NativeDragSlice &surface)
+  {
+    const auto pixels = surface.windowPixels();
+    dispatch_async(capture->queue, ^{
+      capture->dragPixels = pixels;
+      if (auto sink = pixels.lock(); sink && capture->lastImage)
+        sink->update(capture->lastImage);
+    });
+  }
+  void warmPinnedSlice(std::uint64_t revision, int attempts)
+  {
+    if (destroying || revision != titlebarObservationRevision || !dormant || !dormant->primed ||
+        (pinnedSlice && pinnedSlice->sealed()) || !titlebar || !titlebarOutputs || !titlebarPress ||
+        !lifecycle->admission() || !CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft) ||
+        WindowDragTransaction::Clock::now() >= titlebarDeadline)
       return;
+    const auto retry = [this, revision, attempts] {
+      if (attempts > 0)
+        QTimer::singleShot(16, q, [this, revision, attempts] { warmPinnedSlice(revision, attempts - 1); });
+    };
+    CF<CGEventRef> cursor(CGEventCreate(nullptr));
+    if (!cursor)
+      return;
+    const auto point = CGEventGetLocation(cursor.get());
+    if (std::none_of(titlebarOutputs->begin(), titlebarOutputs->end(), [&](const auto &output) {
+          return output.bounds.contains({point.x, point.y}) &&
+                 point.y <= output.bounds.y + (dormant->overlapRequested ? 55 : 165);
+        }))
+      return retry();
+    const QPointer<NativeHost> alive(q);
+    const auto observation = titlebar;
+    const auto snap = observation->read();
+    if (!alive || !snap || observation != titlebar || revision != titlebarObservationRevision || !dormant ||
+        !dormant->primed || !snap->moved || snap->current.y >= snap->initial.y ||
+        snap->window != dormant->source.windowID || snap->process != dormant->source.owningApplication.processID ||
+        !lifecycle->admission() || !CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft))
+      return;
+    auto next = sliceFor(dormant->source, snap->current, true);
+    if (!next)
+      return retry();
+    pinnedSlice = std::move(next);
+    auto *panel = pinnedSlice.get();
+    if (!dormant->preparedSurface && followPinnedGrip && q->onTopApproach) {
+      dormant->preparedSurface = true;
+      // The exact retained titlebar already moved toward this physical
+      // edge. A hint can start the peer's map animation, never a stream.
+      QTimer::singleShot(0, q, [this, revision, slice = QPointer<NativeDragSlice>(panel)] {
+        if (!destroying && revision == titlebarObservationRevision && slice && slice == pinnedSlice.get() &&
+            followPinnedGrip && dormant && dormant->primed && q->onTopApproach && lifecycle->admission() &&
+            WindowDragTransaction::Clock::now() < titlebarDeadline &&
+            CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft)) {
+          CallbackScope scope(*this);
+          q->onTopApproach();
+        }
+      });
+    }
+    if (!pinnedSlice->sealed()) {
+      windowDragDiagnostic("drag.patch", "overlap", "Preparing only the region inside the moving window");
+      connectWindowPixels(dormant->capture, *panel);
+      QTimer::singleShot(0, panel, [panel] { panel->preparePanel(); });
+      QTimer::singleShot(600, q, [this, revision, surface = QPointer<NativeDragSlice>(panel)] {
+        if (revision == titlebarObservationRevision && surface && pinnedSlice.get() == surface && !surface->sealed())
+          pinnedSlice.reset();
+      });
+      return retry();
+    }
+    windowDragDiagnostic("drag.patch", "preparing", "Matched the pinned title bar before the edge");
+    connectWindowPixels(dormant->capture, *panel);
+    const QPoint grip(
+        qRound(snap->current.x + titlebarPress->x - snap->initial.x),
+        qRound(snap->current.y + titlebarPress->y - snap->initial.y)
+    );
+    QTimer::singleShot(0, panel, [panel, grip, follow = followPinnedGrip] {
+      panel->preparePanel();
+      if (follow)
+        panel->followPin(grip);
+    });
+    QTimer::singleShot(450, q, [this, revision, surface = QPointer<NativeDragSlice>(panel)] {
+      if (revision == titlebarObservationRevision && surface && pinnedSlice.get() == surface)
+        pinnedSlice.reset();
+    });
+  }
+  // Only a real upward drag of this exact standard title bar may prime
+  // one local sample. An ordinary click, a different press and a timeout
+  // cannot start a stream. Publish nothing before the normal edge join.
+  void primeApproach(std::uint64_t revision, int attempts)
+  {
+    if (destroying || revision != titlebarObservationRevision || !dormant || dormant->primed || !titlebar ||
+        !titlebarOutputs || !titlebarPress || !lifecycle->admission() ||
+        !CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft) ||
+        WindowDragTransaction::Clock::now() >= titlebarDeadline)
+      return;
+    const auto retry = [this, revision, attempts] {
+      if (attempts > 0)
+        QTimer::singleShot(32, q, [this, revision, attempts] { primeApproach(revision, attempts - 1); });
+    };
+    CF<CGEventRef> cursor(CGEventCreate(nullptr));
+    if (!cursor || dispatch_group_wait(dormant->build, DISPATCH_TIME_NOW) != 0)
+      return retry();
+    const auto point = CGEventGetLocation(cursor.get());
+    if (point.y > titlebarPress->y - 12 ||
+        std::none_of(titlebarOutputs->begin(), titlebarOutputs->end(), [&](const auto &output) {
+          return output.bounds.contains({point.x, point.y}) && point.y <= output.bounds.y + 240;
+        }))
+      return retry();
+    const QPointer<NativeHost> alive(q);
+    const auto observation = titlebar;
+    const auto snap = observation->read();
+    if (!alive || !snap || observation != titlebar || revision != titlebarObservationRevision || !dormant ||
+        !dormant->stream || dormant->primed || snap->process != dormant->source.owningApplication.processID ||
+        snap->window != dormant->source.windowID || !lifecycle->admission() ||
+        !CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft))
+      return;
+    if (!snap->moved || snap->current.y >= snap->initial.y)
+      return retry();
+    auto prepared = dormant;
+    const auto capture = prepared->capture;
+    capture->expectedWidth = int(prepared->configuration.width);
+    capture->expectedHeight = int(prepared->configuration.height);
+    capture->frameRate = static_cast<unsigned>(prepared->configuration.minimumFrameInterval.timescale);
+    capture->staging = true;
+    NSError *error = nil;
+    if (![prepared->stream addStreamOutput:prepared->delegate
+                                      type:SCStreamOutputTypeScreen
+                        sampleHandlerQueue:capture->queue
+                                     error:&error]) {
+      dormant.reset();
+      return;
+    }
+    prepared->primed = true;
+    windowDragDiagnostic("drag.prime", "started", "Keeping one local sample of the approaching window");
+    startStream(prepared->stream, capture);
+    if (@available(macOS 14.0, *))
+      warmPinnedSlice(revision, 70);
+    QTimer::singleShot(1400, q, [this, revision] {
+      if (revision == titlebarObservationRevision && dormant && dormant->primed)
+        dormant.reset();
+    });
+  }
+  void warmTitlebar(SCWindow *source)
+  {
+    if (!source || !capturable(source) || !titlebarPress || source.windowID != titlebarPress->window || !titlebar ||
+        destroying || !holdingEnabled || !lifecycle->admission() ||
+        !CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft) ||
+        dispatch_group_wait(warming, DISPATCH_TIME_NOW) != 0)
+      return;
+    Entry size;
+    size.shareable = source;
+    size.session.source = rect(source.frame);
+    if (!size.session.source.valid())
+      return;
+    auto prepared = std::make_shared<DormantCapture>();
+    prepared->source = source;
+    prepared->configuration = configuration(size, true);
+    prepared->delegate = [[DFWindowStream alloc] init];
+    prepared->delegate->capture = prepared->capture;
+    prepared->capture->settings = captureSettings;
+    const auto rate = static_cast<unsigned>(prepared->configuration.minimumFrameInterval.timescale);
+    const int width = size.pixelWidth, height = size.pixelHeight;
+    const auto group = warming;
+    dormant = prepared;
+    // Both costs can be paid concurrently. No stream output is attached,
+    // no sample is requested and no frame callback exists at this stage.
+    dispatch_group_enter(group);
+    dispatch_group_async(prepared->build, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      @autoreleasepool {
+        auto filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:source];
+        prepared->stream = [[SCStream alloc] initWithFilter:filter
+                                              configuration:prepared->configuration
+                                                   delegate:prepared->delegate];
+      }
+      dispatch_group_leave(group);
+    });
+    dispatch_group_async(group, prepared->capture->queue, ^{
+      @autoreleasepool {
+        makeEncoder(prepared->capture, width, height, rate);
+      }
+    });
+    if (qEnvironmentVariableIntValue("DESKFLOW_WINDOWSHARE_LOCAL_DRAG_PATCH") == 1)
+      primeApproach(titlebarObservationRevision, 55);
+  }
+  // The picker snapshot can predate the window under the pointer.
+  void resolveTitlebar(CGWindowID lookupOnly = 0)
+  {
+    if (resolvingTitlebar || destroying || !lifecycle->admission())
+      return;
+    if (!lookupOnly && (!titlebarPress || !titlebar || WindowDragTransaction::Clock::now() >= titlebarDeadline))
+      return;
+    const auto id = lookupOnly ? lookupOnly : titlebarPress->window;
+    if (const auto source = catalog.find(id); source != catalog.end()) {
+      if (!lookupOnly && CGPreflightScreenCaptureAccess())
+        warmTitlebar(source->second);
+      return;
+    }
     resolvingTitlebar = true;
     const auto revision = titlebarObservationRevision;
-    const auto id = titlebarPress->window;
     auto life = lifetime;
-    [SCShareableContent
-        getShareableContentExcludingDesktopWindows:YES
-                               onScreenWindowsOnly:NO
-                                 completionHandler:^(SCShareableContent *content, NSError *failure) {
-                                   SCWindow *match = nil;
-                                   if (!failure)
-                                     for (SCWindow *window in content.windows)
-                                       if (window.windowID == id && capturable(window)) {
-                                         match = window;
-                                         break;
-                                       }
-                                   std::lock_guard lock(life->mutex);
-                                   if (!life->receiver)
-                                     return;
-                                   QMetaObject::invokeMethod(
-                                       life->receiver,
-                                       [this, revision, id, match] {
-                                         resolvingTitlebar = false;
-                                         if (revision != titlebarObservationRevision)
-                                           return resolveTitlebar(); // Coalesce onto the latest press only.
-                                         if (destroying || !lifecycle->admission() || !titlebar || !titlebarPress ||
-                                             titlebarPress->window != id ||
-                                             WindowDragTransaction::Clock::now() >= titlebarDeadline)
-                                           return;
-                                         titlebarShareable = match;
-                                         windowDragDiagnostic(
-                                             "drag.lookup", match ? "observed" : "refused",
-                                             "Resolved the pressed window outside the picker"
-                                         );
-                                       },
-                                       Qt::QueuedConnection
-                                   );
-                                 }];
+    auto finish = ^(SCShareableContent *content, NSError *failure) {
+      SCWindow *match = nil;
+      if (content && !failure) {
+        for (SCWindow *window in content.windows) {
+          if (window.windowID == id && capturable(window)) {
+            match = window;
+            break;
+          }
+        }
+      }
+      std::lock_guard lock(life->mutex);
+      if (!life->receiver)
+        return;
+      QMetaObject::invokeMethod(
+          life->receiver,
+          [this, revision, id, match, outputs = content.displays, host = native::dragPanelProcess(content)] {
+            resolvingTitlebar = false;
+            if (revision != titlebarObservationRevision)
+              return resolveTitlebar(); // Coalesce onto the latest press only.
+            if (destroying || !lifecycle->admission() || !titlebar || !titlebarPress || titlebarPress->window != id ||
+                WindowDragTransaction::Clock::now() >= titlebarDeadline)
+              return;
+            if (match) {
+              captureOutputs = outputs;
+              captureHost = host;
+            }
+            titlebarShareable = match;
+            warmTitlebar(match);
+            windowDragDiagnostic(
+                "drag.lookup", match ? "observed" : "refused", "Resolved the pressed window outside the picker"
+            );
+          },
+          Qt::QueuedConnection
+      );
+    };
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      @autoreleasepool {
+        if (!CGPreflightScreenCaptureAccess())
+          return finish(nil, nil);
+        [SCShareableContent getShareableContentExcludingDesktopWindows:YES
+                                                   onScreenWindowsOnly:NO
+                                                     completionHandler:finish];
+      }
+    });
   }
   void refresh()
   {
@@ -3758,6 +4139,8 @@ struct NativeHost::Impl
                                            );
                                            return;
                                          }
+                                         captureOutputs = content.displays;
+                                         captureHost = native::dragPanelProcess(content);
                                          catalog.clear();
                                          QVector<Candidate> candidates;
                                          for (SCWindow *window in content.windows) {
@@ -3845,7 +4228,10 @@ struct NativeHost::Impl
                 }];
     capture->forceKeyframe = true;
   }
-  void exportWindow(std::uint32_t id, unsigned attempt = 0, std::optional<WindowDragBinding> drag = std::nullopt)
+  void exportWindow(
+      std::uint32_t id, unsigned attempt = 0, std::optional<WindowDragBinding> drag = std::nullopt,
+      std::future<bool> dragPermission = {}
+  )
   {
     lifecycleDiagnostic(
         "Host", "source.identify", "started", "Identify the source before export",
@@ -3876,9 +4262,32 @@ struct NativeHost::Impl
       restoreAll(KeyboardRouteReason::AuthorityLost);
       return;
     }
-    if (!CGPreflightScreenCaptureAccess() || !AXIsProcessTrusted()) {
+    if (drag)
+      windowDragDiagnostic("drag.source", "display", "Checked the physical output layout");
+    const auto preflight = std::chrono::steady_clock::now();
+    // Each drag brings one fresh read from this exact synchronous
+    // preparation. Discard a late result, never borrow from another
+    // attempt or extend the deadline to wait for a worker.
+    const bool canCapture =
+        drag ? dragPermission.valid() &&
+                   dragPermission.wait_for(std::chrono::milliseconds(120)) == std::future_status::ready &&
+                   dragPermission.get() && WindowDragTransaction::Clock::now() < titlebarDeadline &&
+                   lifecycle->current(admitted) && !destroying
+             : CGPreflightScreenCaptureAccess();
+    const auto captureChecked = std::chrono::steady_clock::now();
+    if (!canCapture || !AXIsProcessTrusted()) {
       error("Export requires Screen Recording and Accessibility permission");
       return;
+    }
+    if (drag && windowDragDiagnosticsEnabled()) {
+      const auto us = [](auto duration) {
+        return qint64(std::chrono::duration_cast<std::chrono::microseconds>(duration).count());
+      };
+      windowDragDiagnostic(
+          "drag.source", "authorized", "Verified the display and capture permissions",
+          {{"captureWaitUs", us(captureChecked - preflight)},
+           {"accessibilityUs", us(std::chrono::steady_clock::now() - captureChecked)}}
+      );
     }
     if (!eventSource) {
       error("Cannot create private input event source");
@@ -3905,15 +4314,29 @@ struct NativeHost::Impl
       error("Window is no longer in the capture catalog; refresh and retry");
       return;
     }
-    auto current = identity(id, nullptr, IdentityDetail::Full);
+    // The SCWindow already holds this application's bundle identifier.
+    // Keep the title, owner and process birth fresh without a synchronous
+    // LaunchServices lookup on the path to the first drag frame.
+    auto current = identity(id, nullptr, drag ? IdentityDetail::Title : IdentityDetail::Full);
     if (!current || current->pid != shareable.owningApplication.processID) {
       error("Window identity changed; refresh and retry");
       return;
     }
+    if (drag) {
+      current->bundle = string(shareable.owningApplication.bundleIdentifier);
+      windowDragDiagnostic("drag.source", "identified", "Matched the source and WindowServer owner");
+    }
     auto e = std::make_unique<Entry>();
     QString diagnostic;
     bool retryable = false;
-    e->window = matchAX(*current, &diagnostic, &retryable);
+    // An ordinary drag already holds the exact AX object from the hit
+    // test. Never select a fresh one by scanning a busy application's
+    // windows during the crossing. The read below checks the live AX ID,
+    // WindowServer owner, process birth, visibility and dimensions again.
+    if (drag)
+      e->window = titlebar ? titlebar->copyRetainedWindow() : nullptr;
+    else
+      e->window = matchAX(*current, &diagnostic, &retryable);
     if (!alive || !lifecycle->current(admitted))
       return;
     if (!e->window) {
@@ -3936,7 +4359,7 @@ struct NativeHost::Impl
       const auto observed = retainedTitlebar ? retainedTitlebar->read() : std::nullopt;
       if (!alive || !lifecycle->current(admitted))
         return;
-      if (!observed || titlebar != retainedTitlebar || observed->process != current->pid ||
+      if (!observed || titlebar != retainedTitlebar || observed->window != id || observed->process != current->pid ||
           !retainedTitlebar->matchesNativeWindow(e->window) ||
           WindowDragTransaction::Clock::now() >= titlebarDeadline) {
         error("Titlebar identity changed before drag preparation; preserving the source window");
@@ -3972,6 +4395,8 @@ struct NativeHost::Impl
     e->session.original = *axFrame;
     e->session.journaled = true;
     e->session.prepare(1, *axFrame, *axFrame);
+    if (drag)
+      windowDragDiagnostic("drag.source", "verified", "Checked the retained native source");
     e->macFrame = windowFrame(e->window, *axFrame);
     if (e->macFrame) {
       e->buttonPixels = windowButtons.render(*e->macFrame);
@@ -4008,8 +4433,24 @@ struct NativeHost::Impl
     );
     const QPointer<NativeHost> alive(q);
     e->started = QDateTime::currentMSecsSinceEpoch();
-    e->capture = std::make_shared<Capture>();
-    e->capture->receiver = q;
+    e->configuration = configuration(*e, true);
+    std::shared_ptr<DormantCapture> prepared;
+    if (e->windowDrag && dormant && dormant->source == e->shareable &&
+        dormant->configuration.width == e->configuration.width &&
+        dormant->configuration.height == e->configuration.height &&
+        CMTimeCompare(dormant->configuration.minimumFrameInterval, e->configuration.minimumFrameInterval) == 0 &&
+        dormant->capture->settings == captureSettings) {
+      prepared = std::exchange(dormant, {});
+      if (prepared->primed)
+        e->stream = prepared->stream;
+    }
+    e->capture = prepared ? prepared->capture : std::make_shared<Capture>();
+    if (!prepared)
+      e->capture->settings = captureSettings;
+    {
+      std::lock_guard lock(e->capture->mutex);
+      e->capture->receiver = q;
+    }
     const auto session = e->session.id, epoch = e->session.epoch;
     e->capture->frame = [this, session, epoch](std::uint64_t geometry, QByteArray bytes) {
       auto *entry = this->entry(session, epoch);
@@ -4042,19 +4483,21 @@ struct NativeHost::Impl
       if (alive && entry(session, epoch))
         restore(session);
     };
-    e->delegate = [[DFWindowStream alloc] init];
-    e->delegate->capture = e->capture;
-    e->configuration = configuration(*e, true);
+    e->delegate = prepared ? prepared->delegate : [[DFWindowStream alloc] init];
+    if (!prepared)
+      e->delegate->capture = e->capture;
     e->capture->geometry = e->session.geometry;
     e->capture->expectedWidth = e->pixelWidth;
     e->capture->expectedHeight = e->pixelHeight;
-    e->capture->settings = captureSettings;
     e->capture->frameRate = static_cast<unsigned>(e->configuration.minimumFrameInterval.timescale);
     const auto capture = e->capture;
-    const auto makeStream = [capture, shareable = e->shareable, config = e->configuration,
+    const auto makeStream = [capture, prepared, shareable = e->shareable, config = e->configuration,
                              delegate = e->delegate](QString &reason) -> SCStream * {
-      auto filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:shareable];
-      auto stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:delegate];
+      SCStream *stream = prepared ? prepared->stream : nil;
+      if (!stream) {
+        auto filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:shareable];
+        stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:delegate];
+      }
       NSError *failure = nil;
       if (![stream addStreamOutput:delegate
                               type:SCStreamOutputTypeScreen
@@ -4090,6 +4533,8 @@ struct NativeHost::Impl
     if (!lifecycle->current(admitted))
       return;
     auto &stored = *entries.at(session);
+    if (prepared)
+      prepared->claimed = true;
     opened(stored);
     if (!alive || !lifecycle->current(admitted))
       return;
@@ -4102,7 +4547,43 @@ struct NativeHost::Impl
     // draining real ups, holds and cancellations on the Host while a dormant
     // stream is configured. Only the owning Qt thread may start capture.
     const auto binding = stillOpen->windowDrag->binding();
-    dispatch_async(capture->queue, ^{
+    windowDragDiagnostic("drag.warm", prepared ? "claimed" : "cold", "Checked dormant resources for the exact source");
+    if (prepared && prepared->primed) {
+      if (!stillOpen->windowDrag->current(binding) || !stillOpen->windowDrag->held() || stillOpen->dragRealRelease ||
+          !titlebar || !titlebar->matchesNativeWindow(stillOpen->window) ||
+          !CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft))
+        return (void)restore(session);
+      dispatch_async(capture->queue, ^{
+        @autoreleasepool {
+          if (capture->stopped)
+            return;
+          std::optional<Capture::EncodedFrame> first;
+          {
+            std::lock_guard lock(capture->mutex);
+            if (capture->stopped)
+              return;
+            first = std::exchange(capture->staged, {});
+            if (first && (first->geometry != capture->geometry || first->generation != capture->generation))
+              first.reset();
+            // Retire any outstanding speculative callback before opening
+            // the live stream. The next sample starts a fresh GOP.
+            ++capture->generation;
+            capture->forceKeyframe = true;
+            capture->staging = false;
+          }
+          windowDragDiagnostic("drag.prime", first ? "ready" : "pending", "Claimed the verified source stream");
+          if (first) {
+            capture->lastSample = QDateTime::currentMSecsSinceEpoch();
+            capture->deliver(std::move(first->bytes), true, first->geometry, first->generation + 1);
+          } else if (capture->lastImage) {
+            encodeImage(capture, capture->lastImage, true);
+          }
+        }
+      });
+      return;
+    }
+    const auto build = prepared ? prepared->build : dispatch_group_create();
+    dispatch_group_notify(build, capture->queue, ^{
       @autoreleasepool {
         if (capture->stopped)
           return;
@@ -4132,6 +4613,63 @@ struct NativeHost::Impl
         );
       }
     });
+  }
+  // Only for the exact admitted Mac window. This filter never captures a
+  // display. The local background patch has a separate, one-way sink.
+  // Race the first real-time sample when the speculative stream missed
+  // the edge. The serial capture queue picks the first valid source frame.
+  static void requestDragFrame(SCWindow *window, SCStreamConfiguration *config, const std::shared_ptr<Capture> &capture)
+  {
+    if (@available(macOS 14.0, *)) {
+      const std::weak_ptr<Capture> weak = capture;
+      const auto geometry = capture->geometry.load(), generation = capture->generation.load();
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+          auto source = weak.lock();
+          if (!source || source->stopped || source->generation != generation ||
+              !CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft))
+            return;
+          auto filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:window];
+          [SCScreenshotManager
+              captureSampleBufferWithFilter:filter
+                              configuration:config
+                          completionHandler:^(CMSampleBufferRef sample, NSError *error) {
+                            auto active = weak.lock();
+                            if (!active || error || !sample || !CMSampleBufferIsValid(sample) ||
+                                !CMSampleBufferDataIsReady(sample) || active->stopped)
+                              return;
+                            const auto time = CMSampleBufferGetPresentationTimeStamp(sample);
+                            auto image = CMSampleBufferGetImageBuffer(sample);
+                            if (!image || !CaptureTimeline::valid(time) ||
+                                CVPixelBufferGetPixelFormatType(image) != config.pixelFormat)
+                              return;
+                            const auto duration = CMSampleBufferGetDuration(sample);
+                            CVPixelBufferRetain(image);
+                            dispatch_async(active->queue, ^{
+                              @autoreleasepool {
+                                if (!active->stopped && active->acceptingFrames && !active->staging &&
+                                    !active->lastImage && active->geometry == geometry &&
+                                    active->generation == generation &&
+                                    CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft)) {
+                                  active->waitingForStream = true;
+                                  encodeImage(active, image, false, time, duration);
+                                  if (active->lastImage == image) {
+                                    if (auto pixels = active->dragPixels.lock())
+                                      pixels->update(image);
+                                    windowDragDiagnostic(
+                                        "drag.frame", "captured", "First window sample arrived before the stream"
+                                    );
+                                  } else {
+                                    active->waitingForStream = false;
+                                  }
+                                }
+                                CVPixelBufferRelease(image);
+                              }
+                            });
+                          }];
+        }
+      });
+    }
   }
   static void startStream(SCStream *stream, std::shared_ptr<Capture> capture)
   {
@@ -4536,6 +5074,7 @@ struct NativeHost::Impl
         return;
       }
       e->relocating = false;
+      e->dragSlice.reset();
       e->session.commit(epoch);
       lifecycleDiagnostic(
           "Host", "source.commit", "completed", "Source export committed",
@@ -4646,7 +5185,7 @@ struct NativeHost::Impl
           return persisted;
         };
         access.place = [this, current, layoutCurrent, sourceTransaction, placementStarted, window, guardFailed,
-                        expected](Rect destination, std::function<void(bool)> complete) {
+                        expected](HoldingPlacement plan, std::function<void(bool)> complete) {
           if (!current() || !sourceTransaction->attemptMutation()) {
             complete(false);
             return;
@@ -4688,11 +5227,11 @@ struct NativeHost::Impl
             return current() != nullptr;
           };
           auto placement = std::make_shared<ObservedPlacement>(
-              window->get(), expected, destination, [current] { return current() != nullptr; }, placementCurrent,
+              window->get(), expected, plan.destination, [current] { return current() != nullptr; }, placementCurrent,
               std::move(complete)
           );
           current()->placement = placement;
-          placement->start();
+          placement->start(plan.resize);
         };
         relocateHoldingWindow(
             {session, epoch}, paintedGeometry, std::move(access),
@@ -5461,14 +6000,11 @@ struct NativeHost::Impl
       // A failed WindowServer query is not proof that the window disappeared.
       // Restoration can use retained AX identity only at the same process birth.
       const auto destination = requested ? requested : recoverFrame(original);
-      if (!current() || !destination || launchTime(expected.pid) != expected.launch || !current() || !mayPlace() ||
-          !setBounds(window.get(), *destination, mayPlace, "source.restore-place"))
+      if (!current() || !destination || launchTime(expected.pid) != expected.launch || !current() || !mayPlace())
         return false;
-      if (requested) {
-        const auto actual = bounds(window.get());
-        if (!current() || !actual || !sameGeometry(*actual, *requested))
-          return false;
-      }
+      if (requested ? !placeReturnedWindow(window.get(), expected, *requested, mayPlace)
+                    : !setBounds(window.get(), *destination, mayPlace, "source.restore-place"))
+        return false;
       if (mayPlace() && raise) {
         AXUIElementPerformAction(window.get(), kAXRaiseAction);
         if (requested && mayPlace())
@@ -5514,6 +6050,8 @@ struct NativeHost::Impl
     titlebar.reset();
     titlebarPress.reset();
     titlebarShareable = nil;
+    dormant.reset();
+    pinnedSlice.reset();
     titlebarOutputs.reset();
     releases(std::nullopt, reason);
     if (!alive)
@@ -5605,6 +6143,8 @@ struct NativeHost::Impl
       titlebar.reset();
       titlebarPress.reset();
       titlebarShareable = nil;
+      dormant.reset();
+      pinnedSlice.reset();
       titlebarOutputs.reset();
     }
     if (entries.empty())
@@ -5876,7 +6416,7 @@ void NativeHost::exportWindow(std::uint32_t id)
 {
   m_impl->exportWindow(id);
 }
-void NativeHost::observeWindowPointer(const LocalWindowPointer &pointer)
+void NativeHost::observeWindowPointer(const LocalWindowPointer &pointer, bool splitPreview)
 {
   if (QThread::currentThread() != thread())
     return;
@@ -5884,6 +6424,8 @@ void NativeHost::observeWindowPointer(const LocalWindowPointer &pointer)
   m_impl->titlebar.reset();
   m_impl->titlebarPress.reset();
   m_impl->titlebarShareable = nil;
+  m_impl->dormant.reset();
+  m_impl->pinnedSlice.reset();
   m_impl->titlebarOutputs.reset();
   const bool canObserve = m_impl->titlebarObservationRevision != std::numeric_limits<std::uint64_t>::max();
   const auto revision = canObserve ? ++m_impl->titlebarObservationRevision : m_impl->titlebarObservationRevision;
@@ -5914,7 +6456,12 @@ void NativeHost::observeWindowPointer(const LocalWindowPointer &pointer)
       !m_impl->lifecycle->admission() || m_impl->destroying)
     return;
   QString reason;
-  auto observation = NativeTitlebarObservation::begin(pointer.window, {pointer.x, pointer.y}, &reason);
+  auto observation = NativeTitlebarObservation::begin(pointer.window, {pointer.x, pointer.y}, &reason, [&] {
+    if (alive && m_impl->titlebarObservationRevision == revision && m_impl->holdingEnabled &&
+        qEnvironmentVariableIntValue("DESKFLOW_WINDOWSHARE_LOCAL_DRAG_PATCH") == 1 &&
+        CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft))
+      m_impl->resolveTitlebar(pointer.window);
+  });
   windowDragDiagnostic(
       "drag.titlebar", observation ? "observed" : "refused",
       observation ? QStringLiteral("Retained the exact native title bar") : reason
@@ -5925,6 +6472,7 @@ void NativeHost::observeWindowPointer(const LocalWindowPointer &pointer)
       !CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft))
     return;
   m_impl->titlebar = std::move(observation);
+  m_impl->followPinnedGrip = splitPreview;
   m_impl->titlebarPress = pointer;
   m_impl->titlebarOutputs = outputs;
   m_impl->titlebarDeadline = WindowDragTransaction::Clock::now() + WindowDragTransaction::dragBudget;
@@ -5947,6 +6495,17 @@ std::optional<Owner> NativeHost::prepareWindowDrag(const WindowDragBinding &bind
       press->sequence != binding.pressSequence || press->sourceTime != binding.pressTime ||
       press->window != binding.window || press->eventNumber != binding.eventNumber)
     return std::nullopt;
+  // The edge and press are bound. The permission call may span several
+  // refreshes, so run it alongside the independent live title-bar and
+  // display reads. Only this stack frame can consume the result. Nothing
+  // about the window or the host is sent to the worker.
+  const auto permission = std::make_shared<std::promise<bool>>();
+  auto result = permission->get_future();
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    @autoreleasepool {
+      permission->set_value(CGPreflightScreenCaptureAccess());
+    }
+  });
   const auto retainedTitlebar = m_impl->titlebar;
   QString reason;
   const auto observed = retainedTitlebar->read(&reason);
@@ -5960,7 +6519,7 @@ std::optional<Owner> NativeHost::prepareWindowDrag(const WindowDragBinding &bind
       m_impl->titlebarPress != press ||
       !CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft))
     return std::nullopt;
-  m_impl->exportWindow(binding.window, 0, binding);
+  m_impl->exportWindow(binding.window, 0, binding, std::move(result));
   if (!alive)
     return std::nullopt;
   for (const auto &[id, entry] : m_impl->entries)
@@ -5984,6 +6543,123 @@ std::optional<std::int32_t> NativeHost::topWindowGripY(const WindowDragBinding &
     }
   }
   return {};
+}
+std::optional<std::int32_t> NativeHost::earlyTopWindowGripY(const WindowDragBinding &binding) const
+{
+  // macOS can enter Mission Control if an upward drag lingers on y=0.
+  // Observe the same title hit, live press and output *before* AppKit
+  // metadata and the first frame. Only Core can preserve its own press.
+  if (QThread::currentThread() != thread() || !validWindowDragBinding(binding) ||
+      binding.direction != WindowDragDirection::Export || binding.drag <= m_impl->lastWindowDrag ||
+      !m_impl->lifecycle->admission() || m_impl->destroying || !m_impl->holdingEnabled || !m_impl->titlebar ||
+      !m_impl->titlebarOutputs || !m_impl->titlebarPress ||
+      qEnvironmentVariableIntValue("DESKFLOW_WINDOWSHARE_LOCAL_DRAG_PATCH") != 1)
+    return {};
+  const auto press = *m_impl->titlebarPress;
+  if (press.captureEpoch != binding.captureEpoch || press.sequence != binding.pressSequence ||
+      press.sourceTime != binding.pressTime || press.window != binding.window ||
+      press.eventNumber != binding.eventNumber || WindowDragTransaction::Clock::now() >= m_impl->titlebarDeadline)
+    return {};
+  const auto title = m_impl->titlebar;
+  const QPointer<const NativeHost> alive(this);
+  const auto observed = title->read();
+  const auto outputs = physicalOutputSnapshot();
+  CF<CGEventRef> event(CGEventCreate(nullptr));
+  if (!alive || !observed || !observed->moved || observed->window != binding.window ||
+      observed->current.y >= observed->initial.y || !event || !outputs || m_impl->titlebar != title ||
+      m_impl->titlebarPress != press || !m_impl->titlebarOutputs ||
+      !samePhysicalOutputLayout(*m_impl->titlebarOutputs, *outputs) || !m_impl->lifecycle->admission() ||
+      !CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft))
+    return {};
+  const auto pointer = CGEventGetLocation(event.get());
+  for (const auto &output : *outputs) {
+    if (pointer.y >= output.bounds.y + 2)
+      continue;
+    const auto grip = topTitlebarGrip(
+        observed->initial, observed->current, {press.x, press.y}, {pointer.x, pointer.y}, output.bounds
+    );
+    if (grip) {
+      const auto &r = observed->current;
+      if (m_impl->pinnedSlice && m_impl->pinnedSlice->sealed() && m_impl->dormant &&
+          m_impl->dormant->source.windowID == binding.window &&
+          m_impl->pinnedSlice->atFrame(
+              QRect(qRound(r.x), qRound(r.y), qRound(r.width), qRound(r.height)), output.displayId
+          ))
+        m_impl->pinnedSlice->alignGrip(qRound(grip->y - observed->current.y));
+      windowDragDiagnostic("drag.grip", "observed", "Verified the original grip before capture setup");
+      return qRound(grip->y);
+    }
+  }
+  return {};
+}
+void NativeHost::maskReturnCursor(QObject *preview)
+{
+  if (preview && QThread::currentThread() == preview->thread() && [NSThread isMainThread] &&
+      qEnvironmentVariableIntValue("DESKFLOW_WINDOWSHARE_LOCAL_DRAG_PATCH") == 1)
+    new native::DragCursor(preview);
+}
+int NativeHost::allowReturnMenuStrip(std::uintptr_t contentView, Rect workFrame, int physicalTop)
+{
+  if (![NSThread isMainThread] || !contentView || !workFrame.valid() ||
+      qEnvironmentVariableIntValue("DESKFLOW_WINDOWSHARE_LOCAL_DRAG_PATCH") != 1)
+    return 0;
+  // Only a passive, frameless companion view can traverse the menu strip.
+  // Access the native view through AppKit's own window list, never a cast
+  // of an external handle. Normal placement always uses the visible area.
+  for (NSWindow *window in NSApp.windows) {
+    if (reinterpret_cast<std::uintptr_t>((__bridge void *)window.contentView) != contentView)
+      continue;
+    if (!window.ignoresMouseEvents || window.keyWindow || (window.styleMask & NSWindowStyleMaskTitled))
+      return 0;
+    for (NSScreen *screen in NSScreen.screens) {
+      const auto id = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+      const auto bounds = CGDisplayBounds(id);
+      const auto inset = dragMenuInset(screen);
+      if (inset && qRound(bounds.origin.y) == physicalTop && qRound(workFrame.y) == physicalTop + inset &&
+          CGRectContainsRect(bounds, CGRectMake(workFrame.x, workFrame.y, workFrame.width, workFrame.height))) {
+        window.level = NSMainMenuWindowLevel + 1;
+        return window.level == NSMainMenuWindowLevel + 1 ? inset : 0;
+      }
+    }
+  }
+  return 0;
+}
+bool NativeHost::prepareDragSlice(const WindowDragBinding &binding)
+{
+  if (QThread::currentThread() != thread() || !m_impl->lifecycle->admission() || !m_impl->titlebar ||
+      !m_impl->titlebarOutputs || binding.direction != WindowDragDirection::Export ||
+      qEnvironmentVariableIntValue("DESKFLOW_WINDOWSHARE_LOCAL_DRAG_PATCH") != 1)
+    return false;
+  if (@available(macOS 14.0, *)) {
+    for (const auto &[id, entry] : m_impl->entries) {
+      if (!entry->windowDrag || entry->windowDrag->binding() != binding || !entry->windowDrag->held() ||
+          entry->session.phase != Phase::Preparing || entry->dragRealRelease || !entry->macFrame || !entry->capture ||
+          entry->dragSlice || !m_impl->titlebar->matchesNativeWindow(entry->window))
+        continue;
+      entry->dragSlice = m_impl->sliceFor(entry->shareable, entry->identity.frame, false);
+      m_impl->pinnedSlice.reset();
+      if (!entry->dragSlice)
+        return false;
+      if (!entry->stream)
+        Impl::requestDragFrame(entry->shareable, entry->configuration, entry->capture);
+      Impl::connectWindowPixels(entry->capture, *entry->dragSlice);
+      auto *surface = entry->dragSlice.get();
+      QTimer::singleShot(0, surface, [surface] { surface->preparePanel(); });
+      return true;
+    }
+  }
+  return false;
+}
+void NativeHost::showDragSlice(const WindowDragBinding &binding, double visible, bool dropping, double lateral)
+{
+  if (QThread::currentThread() != thread() || !m_impl->lifecycle->admission())
+    return;
+  for (const auto &[id, entry] : m_impl->entries)
+    if (entry->dragSlice && entry->windowDrag && entry->windowDrag->binding() == binding &&
+        entry->session.phase == Phase::Preparing && entry->windowDrag->current(binding)) {
+      entry->dragSlice->present(visible, dropping, lateral);
+      return;
+    }
 }
 bool NativeHost::retainTopWindowGrip(const WindowDragBinding &binding)
 {
@@ -6048,6 +6724,10 @@ bool NativeHost::releaseWindowDrag(const WindowDragBinding &binding, const Windo
       );
       return false;
     }
+    if (!entry->stream || !entry->capture || entry->capture->waitingForStream) {
+      windowDragDiagnostic("drag.release-check", "rejected", "The live window stream has not started");
+      return false;
+    }
     if (!drag->release(binding, release)) {
       windowDragDiagnostic("drag.release-check", "rejected", "Drop no longer belongs to the pending drag");
       return false;
@@ -6066,52 +6746,87 @@ bool NativeHost::releaseWindowDrag(const WindowDragBinding &binding, const Windo
 std::optional<Rect>
 NativeHost::windowReturnFrame(Owner owner, std::uint64_t geometry, Point pointer, Point anchor) const
 {
-  if (QThread::currentThread() != thread() || !std::isfinite(pointer.x) || !std::isfinite(pointer.y) ||
+  std::optional<Rect> result;
+  m_impl->readReturnFrame(owner, geometry, pointer, anchor, false, [&](auto frame) { result = frame; });
+  return result;
+}
+bool NativeHost::inspectWindowReturn(
+    Owner owner, std::uint64_t geometry, Point pointer, Point anchor, ReturnFrameCallback done
+) const
+{
+  return m_impl->readReturnFrame(owner, geometry, pointer, anchor, true, std::move(done));
+}
+bool NativeHost::Impl::readReturnFrame(
+    Owner owner, std::uint64_t geometry, Point pointer, Point anchor, bool asynchronous, ReturnFrameCallback done
+)
+{
+  if (QThread::currentThread() != q->thread() || !done || !std::isfinite(pointer.x) || !std::isfinite(pointer.y) ||
       !std::isfinite(anchor.x) || !std::isfinite(anchor.y) || anchor.x < 0 || anchor.x > 1 || anchor.y < 0 ||
       anchor.y > 1)
-    return {};
-  const QPointer<const NativeHost> alive(this);
-  const auto admitted = m_impl->lifecycle->admission();
-  const auto *entry = m_impl->entry(owner.session, owner.epoch);
-  if (!admitted || m_impl->destroying || m_impl->callbackDepth || !entry || !entry->moved ||
-      entry->session.phase != Phase::Remote || entry->session.geometry != geometry || !entry->visible ||
-      !entry->capture || entry->capture->stopped || entry->family || m_impl->familyBlocked(*entry) ||
-      !m_impl->holding.available())
-    return {};
-  const auto expected = entry->identity;
-  const auto source = entry->session.source;
-  const auto capture = entry->capture;
-  CF<AXUIElementRef> window(static_cast<AXUIElementRef>(CFRetain(entry->window)));
-  const auto observed = identity(expected.id);
-  const auto actual = bounds(window.get());
-  const auto outputs = physicalOutputSnapshot();
-  if (!alive || !observed || observed->pid != expected.pid || observed->launch != expected.launch || !actual ||
-      !sameGeometry(*actual, source) || !closeEnough(*actual, observed->frame) || !outputs ||
-      !m_impl->physicalAtExport || !samePhysicalOutputLayout(*m_impl->physicalAtExport, *outputs) ||
-      !AXIsProcessTrusted() || !CGPreflightScreenCaptureAccess() || !m_impl->lifecycle->current(admitted))
-    return {};
-  entry = m_impl->entry(owner.session, owner.epoch);
-  if (!entry || entry->capture != capture || entry->session.geometry != geometry ||
-      entry->session.phase != Phase::Remote)
-    return {};
-  const auto output = std::find_if(outputs->begin(), outputs->end(), [&](const PhysicalOutputSignature &screen) {
-    return screen.bounds.contains(pointer);
-  });
-  if (output == outputs->end())
-    return {};
-  for (NSScreen *screen in NSScreen.screens) {
-    if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] != output->displayId)
-      continue;
-    const auto workArea = returnWorkArea(output->bounds, rect(screen.frame), rect(screen.visibleFrame));
-    if (!workArea)
+    return false;
+  const auto admitted = lifecycle->admission();
+  const auto *item = entry(owner.session, owner.epoch);
+  if (!admitted || destroying || callbackDepth || !item || !item->moved || item->session.phase != Phase::Remote ||
+      item->session.geometry != geometry || !item->visible || !item->capture || item->capture->stopped ||
+      item->family || familyBlocked(*item) || !holding.available())
+    return false;
+
+  // Nothing in this query needs AppKit, a mutable Entry, or the Qt thread.
+  // Retain only the exact AX object. Queued results never own the host.
+  const auto expected = item->identity;
+  const auto source = item->session.source;
+  const auto capture = item->capture;
+  auto window = std::make_shared<CF<AXUIElementRef>>(static_cast<AXUIElementRef>(CFRetain(item->window)));
+  const auto inspect = [expected, source, window]() -> ReturnOutputs {
+    @autoreleasepool {
+      const auto observed = identity(expected.id);
+      const auto actual = bounds(window->get());
+      auto outputs = physicalOutputSnapshot();
+      if (!observed || observed->pid != expected.pid || observed->launch != expected.launch || !actual ||
+          !sameGeometry(*actual, source) || !closeEnough(*actual, observed->frame) || !outputs ||
+          !AXIsProcessTrusted() || !CGPreflightScreenCaptureAccess())
+        return {};
+      return std::move(*outputs);
+    }
+  };
+  const QPointer<NativeHost> alive(q);
+  const auto project = [this, alive, owner, admitted, capture, geometry, source, pointer,
+                        anchor](const std::optional<ReturnOutputs> &outputs) -> std::optional<Rect> {
+    if (!alive || !outputs || outputs->empty() || destroying || !lifecycle->current(admitted) || !physicalAtExport ||
+        !samePhysicalOutputLayout(*physicalAtExport, *outputs))
       return {};
-    return fitInside(
-        {std::round(pointer.x - anchor.x * source.width), std::round(pointer.y - anchor.y * source.height),
-         source.width, source.height},
-        *workArea
-    );
+    const auto *current = entry(owner.session, owner.epoch);
+    if (!current || current->capture != capture || current->session.geometry != geometry ||
+        current->session.phase != Phase::Remote || !sameGeometry(current->session.source, source) ||
+        !current->visible || !current->moved || current->family || familyBlocked(*current) || capture->stopped ||
+        !holding.available())
+      return {};
+    const auto output = std::find_if(outputs->begin(), outputs->end(), [&](const PhysicalOutputSignature &screen) {
+      return screen.bounds.contains(pointer);
+    });
+    if (output == outputs->end())
+      return {};
+    for (NSScreen *screen in NSScreen.screens) {
+      if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] != output->displayId)
+        continue;
+      const auto workArea = returnWorkArea(output->bounds, rect(screen.frame), rect(screen.visibleFrame));
+      if (!workArea)
+        return {};
+      return fitInside(
+          {std::round(pointer.x - anchor.x * source.width), std::round(pointer.y - anchor.y * source.height),
+           source.width, source.height},
+          *workArea
+      );
+    }
+    return {};
+  };
+  if (!asynchronous) {
+    done(project(inspect()));
+    return true;
   }
-  return {};
+  return returnInspection.request(inspect, [project, done = std::move(done)](std::optional<ReturnOutputs> outputs) {
+    done(project(outputs));
+  });
 }
 bool NativeHost::windowReturnPreviewCurrent(std::uintptr_t contentView, Rect frame)
 {

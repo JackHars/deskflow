@@ -34,6 +34,29 @@ inline bool retryTitlebarPosition(Rect source, Rect accessibility, Rect windowSe
          (std::abs(accessibility.x - windowServer.x) >= 3 || std::abs(accessibility.y - windowServer.y) >= 3);
 }
 
+// A move can finish in WindowServer before a busy application answers
+// Accessibility. A transient timeout permits one *read*, never another
+// mutation. Revocation, an actual mismatch and a second timeout are final.
+enum class ReturnReadback
+{
+  Match,
+  Busy,
+  Rejected
+};
+template <class Current, class Read> bool verifyWindowReturn(Current current, Read read)
+{
+  if (!current())
+    return false;
+  for (unsigned attempt = 0; attempt < 2; ++attempt) {
+    const auto result = read();
+    if (!current())
+      return false;
+    if (result != ReturnReadback::Busy)
+      return result == ReturnReadback::Match;
+  }
+  return false;
+}
+
 // The menu bar can be under a pointer at the top edge while AppKit clamps
 // the title bar below it. Use only the retained press offset and the current
 // frame on this same physical display. Never chase a window to another output.

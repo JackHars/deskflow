@@ -57,6 +57,10 @@ public:
     std::function<bool(const WindowDragBinding &, const LocalWindowDrag &, const WindowDragRelease &)> drop;
     std::function<void(const WindowDragBinding &)> finish;
     std::function<std::optional<std::int32_t>(const WindowDragBinding &)> topGrip;
+    std::function<void(const LocalWindowMove &, const LocalWindowMoveProgress &)> approach{};
+    // Optional local-only observation. A confirmed grip can keep the
+    // pointer off the system's top-edge gesture before video is ready.
+    std::function<std::optional<std::int32_t>(const WindowDragBinding &)> earlyGrip{};
   };
   LocalWindowDragHost(LocalInputChannel &, LocalInputPeerPolicy, Providers);
   ~LocalWindowDragHost();
