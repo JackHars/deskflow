@@ -2,15 +2,20 @@
 
 ## Live Mac window drag over Wi-Fi — 2026-12-26 UTC
 
-The experimental Wi-Fi pair now uses `37caa93d2` plus the Mac-only
-title-bar read fix in `c3b6af958`. See [the drag guide](docs/seamless-windows.md)
+The experimental Wi-Fi pair uses `aebba9eb6`, including the Mac
+placement changes in `6cc80de9b`. See [the drag guide](docs/seamless-windows.md)
 and [the verification record](TESTING.md). The split preview uses an
 explicit Mac-only background permission. The paired experimental
-launchers enable it for this installation. Regular Deskflow is restored.
+launchers enable it for this installation. The driver verified regular
+Deskflow after restoring the window and leaving the test session.
 
 The supervised driver moved a live AppKit window up to GNOME and back
 twice in the same session. The first drag was straight and the second
-followed a shallow arc. Check quick releases, faster diagonal motion
+followed a shallow arc. The title bar now receives the return grab
+even when the pointer stays over the preview as it becomes interactive.
+The first crossing paused for 217 ms and the second for 83 ms.
+Input switched 187–317 ms after release. Keep those delays separate
+from visual continuity. Check quick releases, faster diagonal motion
 and return while the app is busy. Obtain fresh approval before human
 input testing. The wired and Retina checks still need hardware.
 

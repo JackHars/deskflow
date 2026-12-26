@@ -8,9 +8,9 @@ SPDX-License-Identifier: MIT
 
 Use [the drag guide](docs/seamless-windows.md#drag-a-mac-window-up-to-ubuntu)
 and [the real-desktop results](TESTING.md)
-before arranging a hands-on test. The installed experimental pair includes
-the split preview from `37caa93d2` and the Mac title-bar fix from
-`c3b6af958`. The regular Deskflow installation remains separate.
+before arranging a hands-on test. The installed experimental pair uses
+`aebba9eb6`, including the Mac placement changes in `6cc80de9b`.
+The regular Deskflow installation remains separate.
 
 * Automated gestures used a disposable window on the approved pair.
   Obtain fresh approval for hands-on testing. Local signing applies only
@@ -24,6 +24,11 @@ the split preview from `37caa93d2` and the Mac title-bar fix from
   Ubuntu with the Mac mouse and pull down. Check the pointer on each desktop,
   the empty recovery journal, and the ordinary connection after exit.
   Compare motion near the boundary separately from input handoff.
+* A return can miss the title bar when the pointer stays inside a
+  preview whose input region is empty until commit. Keep the idle
+  2 × 2 surface transparent. Restore its normal region at binding and
+  keep input blocked until commit. The isolated GNOME drag test now
+  exercises this case with `--split` at three Qt scales.
 * The direct cable and 2× capture checks below are still open. Treat
   display-scale changes, larger active windows and other window styles
   as separate cases.

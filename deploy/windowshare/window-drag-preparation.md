@@ -65,6 +65,17 @@ the session and geometry, and the original title-bar grip.
   of the connection. Only the first split `Opened` can bind a surface.
   Any other open, close, expiration or incompatible geometry falls back
   to regular creation. There is no change to GNOME settings.
+* On a verified split open, give the bound window its normal Wayland
+  input region **before placement**. If the cursor is already inside,
+  waiting until commit can leave Mutter targeting the underlying app
+  until the pointer exits the window. Keep the same mapped surface and
+  the no-focus flags. Block content input, Mac controls and title-bar
+  actions until the host commits. An unbound surface stays transparent.
+* After a configured top-edge crossing, run the Mac capture permission
+  check alongside the initial native grip inspection. A result belongs
+  to one binding and title-bar observation, expires after 120 ms and
+  can only be consumed once. The pending early check is discarded on
+  return to the event loop. The check itself cannot export a window.
 * The GNOME viewer can map transparently before the first video image.
   A registered surface with a Wayland frame callback may start its
   first native placement while decoding. Its compositor callback and
@@ -91,6 +102,12 @@ the session and geometry, and the original title-bar grip.
   unminimize and size writes. If the verified holding display is
   smaller, still resize first. Keep the fresh authority checks around
   each write and the final placement, frame and containment readbacks.
+  The last move's post-write check also opens the geometry probe.
+  Its final check reads the full window again, including both permissions,
+  and delivers that observation directly to the containment test. If
+  AX is at the destination while WindowServer lags, a later matching
+  WindowServer observation may wake one more probe within the original
+  two seconds. Only a new successful probe can finish placement.
 * On the return path a passive Mac viewer can show just the portion
   extending past the bottom of Ubuntu before the pointer itself crosses.
   Reuse it only for the same remote press, session, connection, native
@@ -356,6 +373,13 @@ logical client and have zero top margin. The harness varies Qt UI scaling
 on a fixed 1280×720 virtual monitor and compares the requested anchor and
 bottom edge to GNOME's measured frame. This checks the coordinate conversion.
 It does not change the physical monitor or exercise its real hardware scale.
+
+Repeat at the same scales with `--split` in place of `--retina`. This
+starts with the empty surface, binds the synthetic Mac window and parks
+the isolated pointer inside the future preview. After commit it grabs
+the title bar without leaving that rectangle. The test requires a native
+grab, downward movement and a single release on the same window and
+Wayland surface. A visible preview alone cannot pass.
 
 With `--ultrawide` in place of `--retina`, a 2517×1048-point Mac source
 sends a capped 3840×1598 frame on a private 3440×1440 GNOME monitor. Let

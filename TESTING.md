@@ -22,19 +22,23 @@ but pauses near the edge reached about 450 ms up and 217 ms back.
 | Wi-Fi path | First Ubuntu pixels | Longest pause up | Longest pause back | Release to Ubuntu | Release to Mac |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Direct, curved, `37caa93d2` | 88 ms | 100 ms | 50 ms | 288 ms | 199 ms |
-| Installed launcher, straight | 240 ms | 117 ms | 67 ms | 367 ms | 268 ms |
-| Installed launcher, curved | 100 ms | 100 ms | 50 ms | 288 ms | 132 ms |
+| Installed, straight, `c3b6af958` | 240 ms | 117 ms | 67 ms | 367 ms | 268 ms |
+| Installed, curved, `c3b6af958` | 100 ms | 100 ms | 50 ms | 288 ms | 132 ms |
+| Installed, straight, `aebba9eb6` | 227 ms | 217 ms | 50 ms | 317 ms | 203 ms |
+| Installed, curved, `aebba9eb6` | 93 ms | 83 ms | 67 ms | 210 ms | 187 ms |
 
-The last two rows used the same process and window, without restarting
-sharing. They ran through the installed network controller and the
-approved local test app. The clock remained visible without two full
-copies, and the pointer stayed visible over the initial drop. A narrow
-tail can remain for a frame, and the two sides still differ briefly in
-how far they have moved. In these runs the 95th percentile of the
-absolute difference between the summed visible heights and the full
-window height was 24 recorded pixels out of 449. Both native releases
-per trip were followed by the intended screen switches. The driver
-checked the original app and window, focus, the presence of the native
+Each installed pair ran both paths in one session with the same window,
+using the installed network controller and the approved local test app.
+In the latest pair the clock stayed visible with no full duplicate or
+measured backward step on either crossing. A narrow strip lingered for
+one frame on the straight run. The first crossing still paused longer
+than the second. In the 98 samples with both parts visible, the 95th
+percentile of the absolute difference between the summed heights and
+the full window height was 30 recorded pixels out of 449, compared
+with 24 in the previous pair. The two displays can briefly show
+different positions. Both releases per trip led to the intended
+screen switches. The driver checked the original app and window,
+focus, the presence of the native
 Mac controls on Ubuntu, recovery journal, temporary display removal
 and the regular connection after cleanup.
 
@@ -52,8 +56,26 @@ input-to-photon latency.
 
 ### Checks
 
-* Three consecutive passes of the Ubuntu viewer, drag preview and
-  bridge tests, then all 27 non-physical tests selected in the Ubuntu
+* An earlier second trip reached Ubuntu but missed the return grab.
+  Restoration returned the clock to the Mac. In an isolated GNOME
+  session the press went to the underlying app if the pointer stayed
+  inside a surface whose input region was empty until commit. Leaving
+  and re-entering worked. Delaying the press or repainting did not.
+  The viewer now sets the normal region when it binds a valid split
+  preview. It still blocks forwarding, controls and grabs until commit.
+  The new `--split` case passed three times at each Qt scale of 1,
+  1.25 and 4/3, with the pointer staying inside at commit. The default,
+  three Retina and ultrawide cases passed as well. These ran on a
+  private GNOME display. All 34 tests in the Ubuntu build passed.
+* The Mac now overlaps a short-lived permission check with the grip
+  and shares placement observations between adjacent checks. A late
+  WindowServer update can prompt another read within the same timeout.
+  The Mac still verifies the app, window, display, permissions and
+  final geometry. Timing varies with load. The two trials do not
+  isolate the effect of the extra read.
+
+* Earlier checks included three consecutive passes of the Ubuntu viewer,
+  drag preview and bridge tests, then all 27 non-physical tests in the Ubuntu
   build. The latter excluded physical input/report, X11 viewport and
   media load. The deployed viewer matched the tested executable.
 * On the Mac, native placement, drag preview, viewer, bridge, holding and

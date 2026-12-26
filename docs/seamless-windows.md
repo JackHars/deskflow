@@ -55,6 +55,9 @@ GNOME run its opening animation before the image arrives. This one
 message tells the peer that a drag is approaching. It contains no
 window information. An unused surface expires after 650 ms. The actual
 crossing still requires a fresh check of the window and the connection.
+The preview starts accepting clicks and keys only after the drop
+finishes. You can then grab the title bar where the pointer landed,
+even if the cursor stayed over the window throughout the drop.
 
 ### Wired sharing and Retina capture
 
