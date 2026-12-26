@@ -1109,6 +1109,18 @@ int main(int argc, char **argv)
     const deskflow::windowshare::Rect initial{400, 137, 640, 368};
     const deskflow::windowshare::Rect axDuringDrag{400, 138, 640, 368};
     const deskflow::windowshare::Rect cgDuringDrag{402, 143, 640, 368};
+    check(
+        native::retryTitlebarPosition(initial, axDuringDrag, cgDuringDrag, 0) &&
+            !native::retryTitlebarPosition(initial, axDuringDrag, axDuringDrag, 1) &&
+            !native::retryTitlebarPosition(initial, axDuringDrag, cgDuringDrag, native::maxTitlebarPositionRetries),
+        "Only a bounded disagreement in released window origins warrants another observation"
+    );
+    check(
+        !native::retryTitlebarPosition(initial, {400, 138, 640.5, 368}, cgDuringDrag, 0) &&
+            !native::retryTitlebarPosition(initial, axDuringDrag, {402, 143, 644, 368}, 0) &&
+            !native::retryTitlebarPosition(initial, axDuringDrag, {malformed.x, 143, 640, 368}, 0),
+        "A resize or invalid release observation cannot borrow the position retry"
+    );
     {
       const deskflow::windowshare::Rect screen{0, 0, 1440, 900}, source{440, 215, 560, 334}, moved{440, 31, 560, 334};
       const deskflow::windowshare::Point press{720, 226}, edge{720, 0};

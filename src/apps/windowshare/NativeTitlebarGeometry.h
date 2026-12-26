@@ -23,6 +23,17 @@ inline bool sameNativeTitlebarExtent(Rect initial, Rect accessibility, Rect wind
          same(initial, windowServer) && same(accessibility, windowServer);
 }
 
+// Immediately after mouse-up WindowServer may still report the previous
+// origin. This permits another observation only. The caller must still
+// verify the exact released drag, native owner, matching frames and deadline.
+inline constexpr unsigned maxTitlebarPositionRetries = 6;
+inline bool retryTitlebarPosition(Rect source, Rect accessibility, Rect windowServer, unsigned retries)
+{
+  return retries < maxTitlebarPositionRetries && sameNativeTitlebarExtent(source, accessibility, windowServer) &&
+         std::abs(accessibility.width - source.width) < 0.25 && std::abs(accessibility.height - source.height) < 0.25 &&
+         (std::abs(accessibility.x - windowServer.x) >= 3 || std::abs(accessibility.y - windowServer.y) >= 3);
+}
+
 // The menu bar can be under a pointer at the top edge while AppKit clamps
 // the title bar below it. Use only the retained press offset and the current
 // frame on this same physical display. Never chase a window to another output.

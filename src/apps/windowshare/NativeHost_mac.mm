@@ -4163,6 +4163,74 @@ struct NativeHost::Impl
       );
     }];
   }
+  void observeReleasedWindow(
+      Owner owner, WindowDragBinding binding, const std::shared_ptr<WindowDragTransaction> &drag, unsigned retries
+  )
+  {
+    const auto admitted = lifecycle->admission();
+    const auto current = [&]() -> Entry * {
+      auto *item = entry(owner.session, owner.epoch);
+      return item && !destroying && lifecycle->current(admitted) && item->windowDrag == drag &&
+                     item->session.phase == Phase::Preparing && !item->dragReleaseFrameObserved &&
+                     item->dragRealRelease && drag->phase() == WindowDragTransaction::Phase::Released &&
+                     drag->current(binding)
+                 ? item
+                 : nullptr;
+    };
+    auto *item = current();
+    if (!item)
+      return;
+    const auto expected = item->identity;
+    CF<AXUIElementRef> window(static_cast<AXUIElementRef>(CFRetain(item->window)));
+    const QPointer<NativeHost> alive(q);
+    AXError frameError = kAXErrorSuccess;
+    const auto actual = bounds(window.get(), {}, &frameError);
+    const auto observed = identity(expected.id);
+    if (!alive || !(item = current()))
+      return;
+    const bool sameOwner = observed && observed->pid == expected.pid && observed->launch == expected.launch &&
+                           CFEqual(window.get(), item->window);
+    const bool sameFrame = actual && observed && closeEnough(*actual, observed->frame);
+    const bool sameSize = actual && std::abs(actual->width - item->session.source.width) < 0.25 &&
+                          std::abs(actual->height - item->session.source.height) < 0.25;
+    const bool pressed = CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft);
+    if (!sameOwner || !sameFrame || !sameSize || pressed) {
+      if (sameOwner && !pressed && actual && observed->onScreen &&
+          retryTitlebarPosition(item->session.source, *actual, observed->frame, retries)) {
+        if (!retries)
+          windowDragDiagnostic("drag.release-frame", "pending", "Waiting for the released window origins to agree");
+        // One outstanding observation. The original absolute drop deadline
+        // and the released transaction are rechecked around every AX query.
+        QTimer::singleShot(20, q, [this, owner, binding, drag, retries] {
+          observeReleasedWindow(owner, binding, drag, retries + 1);
+        });
+        return;
+      }
+      windowDragDiagnostic(
+          "drag.release-frame", "rejected", "Could not confirm the native window after release",
+          {{"axError", int(frameError)},
+           {"observed", bool(observed)},
+           {"sameOwner", sameOwner},
+           {"sameFrame", sameFrame},
+           {"sameSize", sameSize},
+           {"pressed", pressed},
+           {"retries", int(retries)}}
+      );
+      q->cancelWindowDrag(binding);
+      return;
+    }
+    if (retries)
+      windowDragDiagnostic(
+          "drag.release-frame", "confirmed", "Native window frames agree", {{"retries", int(retries)}}
+      );
+    // Roll back to the observed local frame, never an intermediate position
+    // from the moving preview.
+    item->session.original = *actual;
+    item->session.source = *actual;
+    item->dragReleaseFrameObserved = true;
+    if (drag->paintedGeometry())
+      ready(owner.session, owner.epoch, drag->paintedGeometry());
+  }
   void
   ready(std::uint64_t session, std::uint64_t epoch, std::uint64_t paintedGeometry, bool holdingContinuation = false)
   {
@@ -6004,45 +6072,7 @@ bool NativeHost::releaseWindowDrag(const WindowDragBinding &binding, const Windo
     // is the joined real up plus the current released HID state and exact
     // identity/layout, never the passage of a timer or app-consumption claim.
     QTimer::singleShot(0, this, [this, owner, binding, drag] {
-      auto *item = m_impl->entry(owner.session, owner.epoch);
-      if (!item || item->windowDrag != drag || item->session.phase != Phase::Preparing || !drag->current(binding))
-        return;
-      const auto expected = item->identity;
-      CF<AXUIElementRef> window(static_cast<AXUIElementRef>(CFRetain(item->window)));
-      const QPointer<NativeHost> alive(this);
-      AXError frameError = kAXErrorSuccess;
-      const auto actual = bounds(window.get(), {}, &frameError);
-      const auto observed = identity(expected.id);
-      if (!alive)
-        return;
-      item = m_impl->entry(owner.session, owner.epoch);
-      if (!item || item->windowDrag != drag || !drag->current(binding))
-        return;
-      const bool sameOwner = observed && observed->pid == expected.pid && observed->launch == expected.launch;
-      const bool sameFrame = actual && observed && closeEnough(*actual, observed->frame);
-      const bool sameSize = actual && std::abs(actual->width - item->session.source.width) < 0.25 &&
-                            std::abs(actual->height - item->session.source.height) < 0.25;
-      const bool pressed = CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft);
-      if (!sameOwner || !sameFrame || !sameSize || pressed) {
-        windowDragDiagnostic(
-            "drag.release-frame", "rejected", "Could not confirm the native window after release",
-            {{"axError", int(frameError)},
-             {"observed", bool(observed)},
-             {"sameOwner", sameOwner},
-             {"sameFrame", sameFrame},
-             {"sameSize", sameSize},
-             {"pressed", pressed}}
-        );
-        cancelWindowDrag(binding);
-        return;
-      }
-      // If cancellation later needs native rollback, recover the observed
-      // local frame, not a stale position from the moving preview's creation.
-      item->session.original = *actual;
-      item->session.source = *actual;
-      item->dragReleaseFrameObserved = true;
-      if (drag->paintedGeometry())
-        m_impl->ready(owner.session, owner.epoch, drag->paintedGeometry());
+      m_impl->observeReleasedWindow(owner, binding, drag, 0);
     });
     return true;
   }
