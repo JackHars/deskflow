@@ -39,6 +39,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QMetaObject>
@@ -403,6 +404,99 @@ public:
 private:
   T m_value;
 };
+
+// Older AppKit compatibility modes draw detached widgets in the inactive
+// gray appearance, even when enabled. Tint that native mask with AppKit's
+// own system colors. Disabled widgets keep their system transparency.
+static void colorInactiveWidget(QImage &sheet, int index, int side)
+{
+  const int left = index * side;
+  const auto center = sheet.pixelColor(left + side / 2, side / 2);
+  if (center.saturation() > 25 || center.alpha() < 25)
+    return;
+  NSColor *tint = index == MacWindowFrame::Close      ? NSColor.systemRedColor
+                  : index == MacWindowFrame::Minimize ? NSColor.systemYellowColor
+                                                      : NSColor.systemGreenColor;
+  tint = [tint colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+  if (!tint)
+    return;
+  auto color = QColor::fromRgbF(tint.redComponent, tint.greenComponent, tint.blueComponent);
+  for (int y = 0; y < side; ++y)
+    for (int x = left; x < left + side; ++x) {
+      const int alpha = qAlpha(sheet.pixel(x, y));
+      if (alpha > 0) {
+        color.setAlpha(std::min(255, alpha * 255 / center.alpha()));
+        sheet.setPixelColor(x, y, color);
+      }
+    }
+}
+
+// A shared NSWindow may show a sharing badge from its very first
+// ScreenCaptureKit frame. Ask AppKit to draw its standard controls without
+// creating a window, starting another capture or changing the Mac's UI.
+QByteArray renderWindowButtons(const MacWindowFrame &frame)
+{
+  if (!NSThread.isMainThread)
+    return {};
+  @autoreleasepool {
+    const auto size = frame.imageSize();
+    const auto side = frame.buttonPixels();
+    QByteArray bytes(size.width() * size.height() * 4, 0);
+    CF<CGColorSpaceRef> space(CGColorSpaceCreateWithName(kCGColorSpaceSRGB));
+    CF<CGContextRef> context(CGBitmapContextCreate(
+        bytes.data(), size.width(), size.height(), 8, size.width() * 4, space.get(),
+        CGBitmapInfo(kCGImageAlphaPremultipliedLast) | CGBitmapInfo(kCGBitmapByteOrder32Big)
+    ));
+    if (!context)
+      return {};
+    constexpr std::array<NSWindowButton, MacWindowFrame::Count> kinds{
+        NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton
+    };
+    constexpr auto style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable |
+                           NSWindowStyleMaskResizable;
+    for (int index = 0; index < MacWindowFrame::Count; ++index) {
+      const bool enabled = frame.enabled & (1 << index);
+      for (int row = 0; row < 2; ++row) {
+        NSButton *button = [NSWindow standardWindowButton:kinds[index] forStyleMask:style];
+        if (!button)
+          return {};
+        button.frame = NSMakeRect(0, 0, side / 2, side / 2);
+        button.enabled = enabled;
+        button.appearance =
+            [NSAppearance appearanceNamed:row && !enabled ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+        if (row && enabled)
+          [button highlight:YES];
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr
+                                                                        pixelsWide:side
+                                                                        pixelsHigh:side
+                                                                     bitsPerSample:8
+                                                                   samplesPerPixel:4
+                                                                          hasAlpha:YES
+                                                                          isPlanar:NO
+                                                                    colorSpaceName:NSDeviceRGBColorSpace
+                                                                       bytesPerRow:0
+                                                                      bitsPerPixel:0];
+        if (!rep)
+          return {};
+        rep.size = button.bounds.size;
+        [button cacheDisplayInRect:button.bounds toBitmapImageRep:rep];
+        CGImageRef image = rep.CGImage;
+        if (!image)
+          return {};
+        CGContextDrawImage(context.get(), CGRectMake(index * side, (1 - row) * side, side, side), image);
+      }
+    }
+    CGContextFlush(context.get());
+    QImage sheet(
+        reinterpret_cast<uchar *>(bytes.data()), size.width(), size.height(), size.width() * 4,
+        QImage::Format_RGBA8888_Premultiplied
+    );
+    for (int index = 0; index < MacWindowFrame::Count; ++index)
+      if (frame.enabled & (1 << index))
+        colorInactiveWidget(sheet, index, side);
+    return bytes;
+  }
+}
 
 CFTypeRef
 attribute(AXUIElementRef element, CFStringRef name, const QString &diagnosticStep = {}, AXError *error = nullptr)
@@ -1106,8 +1200,6 @@ struct Capture final : std::enable_shared_from_this<Capture>
   std::mutex mutex;
   NativeHost *receiver = nullptr; // mutex protects enqueue vs QObject destruction
   std::function<void(std::uint64_t, QByteArray)> frame;
-  // Installed before start, consumed only on the serial capture queue.
-  std::function<void(CVPixelBufferRef)> firstImage;
   std::function<void(QString)> error;
   std::deque<EncodedFrame> pending;
   std::size_t pendingBytes = 0;
@@ -1657,8 +1749,6 @@ bool modifier(CGKeyCode code)
   deskflow::windowshare::native::encodeImage(
       capture, image, false, CMSampleBufferGetPresentationTimeStamp(sample), CMSampleBufferGetDuration(sample)
   );
-  if (auto first = std::exchange(capture->firstImage, {}))
-    first(image);
 }
 @end
 
@@ -3356,76 +3446,6 @@ struct NativeHost::Impl
     return result.valid({source.width, source.height}) ? std::optional(result) : std::nullopt;
   }
 
-  // A live single-window share may show AppKit's sharing pill over the
-  // buttons. Retain only the real toolbar controls from this window's
-  // initial appearance. Mac system UI and the live stream remain unchanged.
-  static QByteArray buttonImage(CGImageRef image, QRect strip, QSizeF source)
-  {
-    if (!image || !source.isValid() || source.isEmpty())
-      return {};
-    const double sx = CGImageGetWidth(image) / source.width(), sy = CGImageGetHeight(image) / source.height();
-    if (sx < 0.5 || sy < 0.5 || sx > 3 || sy > 3 || std::abs(sx - sy) > .03)
-      return {};
-    CF<CGImageRef> region(CGImageCreateWithImageInRect(
-        image, CGRectMake(strip.x() * sx, strip.y() * sy, strip.width() * sx, strip.height() * sy)
-    ));
-    if (!region)
-      return {};
-    const int width = strip.width() * 2, height = strip.height() * 2;
-    QByteArray bytes(width * height * 4, 0);
-    CF<CGColorSpaceRef> space(CGColorSpaceCreateWithName(kCGColorSpaceSRGB));
-    CF<CGContextRef> context(CGBitmapContextCreate(
-        bytes.data(), width, height, 8, width * 4, space.get(),
-        CGBitmapInfo(kCGImageAlphaPremultipliedLast) | CGBitmapInfo(kCGBitmapByteOrder32Big)
-    ));
-    if (!context)
-      return {};
-    CGContextDrawImage(context.get(), CGRectMake(0, 0, width, height), region.get());
-    return bytes;
-  }
-
-  void retainNativeButtons(const Entry &e, NativeHostLifecycle::Admission admitted)
-  {
-    if (!e.macFrame || e.family)
-      return;
-    const auto weak = std::weak_ptr(e.capture);
-    const auto strip = e.macFrame->strip();
-    const auto size = QSizeF(e.session.source.width, e.session.source.height);
-    const auto id = e.session.id, epoch = e.session.epoch, geometry = e.session.geometry;
-    e.capture->firstImage = [this, weak, id, epoch, geometry, admitted, strip, size](CVPixelBufferRef image) {
-      @autoreleasepool {
-        const auto capture = weak.lock();
-        if (!capture || capture->stopped || capture->geometry != geometry)
-          return;
-        // Use the already-authorized stream's first sample. Starting a second
-        // capture here can stall the edge handoff or race the sharing badge.
-        CGImageRef source = nullptr;
-        const auto status = VTCreateCGImageFromCVPixelBuffer(image, nullptr, &source);
-        CF<CGImageRef> owned(source);
-        if (status || !source)
-          return;
-        auto data = buttonImage(source, strip, size);
-        if (data.isEmpty())
-          return;
-        std::lock_guard lock(capture->mutex);
-        if (!capture->receiver || capture->stopped)
-          return;
-        QMetaObject::invokeMethod(
-            capture->receiver,
-            [this, capture, id, epoch, geometry, admitted, data = std::move(data)] {
-              auto *current = entry(id, epoch);
-              if (!current || current->capture != capture || capture->stopped || !lifecycle->current(admitted) ||
-                  current->session.geometry != geometry || !current->macFrame ||
-                  (current->session.phase != Phase::Preparing && current->session.phase != Phase::Remote))
-                return;
-              current->buttonPixels = data;
-              opened(*current);
-            },
-            Qt::QueuedConnection
-        );
-      }
-    };
-  }
   QJsonObject metadata(const Entry &e) const
   {
     const auto root = familyRoot({e.session.id, e.session.epoch});
@@ -3449,10 +3469,17 @@ struct NativeHost::Impl
     };
     if (e.family)
       result.insert("family", windowFamilyJson(*e.family));
-    if (e.macFrame && e.macFrame->valid(QSizeF(e.session.source.width, e.session.source.height))) {
-      result.insert("macFrame", e.macFrame->json());
-      if (!e.buttonPixels.isEmpty())
-        result.insert("macButtons", QString::fromLatin1(e.buttonPixels.toBase64()));
+    if (e.macFrame) {
+      const auto size = QSizeF(e.session.source.width, e.session.source.height);
+      auto frame = *e.macFrame;
+      // A unified title can span almost the entire width. Keep its hit
+      // region inside the new source when the user narrows the viewer.
+      if (frame.title)
+        frame.title = frame.title->intersected(QRect(QPoint(), size.toSize()));
+      if (frame.valid(size)) {
+        result.insert("macFrame", frame.json());
+        result.insert("macButtonAtlas", QString::fromLatin1(e.buttonPixels.toBase64()));
+      }
     }
     return result;
   }
@@ -3966,6 +3993,11 @@ struct NativeHost::Impl
     e->session.journaled = true;
     e->session.prepare(1, *axFrame, *axFrame);
     e->macFrame = windowFrame(e->window, *axFrame);
+    if (e->macFrame) {
+      e->buttonPixels = renderWindowButtons(*e->macFrame);
+      if (e->buttonPixels.isEmpty())
+        e->macFrame.reset();
+    }
     if (!alive || !lifecycle->current(admitted))
       return;
     lifecycleDiagnostic(
@@ -4083,7 +4115,6 @@ struct NativeHost::Impl
     auto *stillOpen = entry(session, epoch);
     if (!stillOpen)
       return;
-    retainNativeButtons(*stillOpen, admitted);
     if (!stillOpen->windowDrag)
       return startStream(stillOpen->stream, capture);
     // SCStream construction can block longer than the drag heartbeat. Keep

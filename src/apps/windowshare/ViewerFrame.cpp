@@ -16,7 +16,7 @@ namespace {
 // Fixed-size raw pixels avoid handing a peer-supplied file to an image codec.
 QImage nativeButtons(const MacWindowFrame &frame, const QJsonValue &value)
 {
-  const auto size = frame.strip().size() * 2;
+  const auto size = frame.imageSize();
   const auto bytes = size.width() * size.height() * 4;
   const auto encoded = value.toString();
   if (encoded.size() != 4 * ((bytes + 2) / 3))
@@ -24,32 +24,21 @@ QImage nativeButtons(const MacWindowFrame &frame, const QJsonValue &value)
   const auto raw = QByteArray::fromBase64Encoding(encoded.toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
   if (!raw || raw.decoded.size() != bytes)
     return {};
-  return QImage(
-             reinterpret_cast<const uchar *>(raw.decoded.constData()), size.width(), size.height(), size.width() * 4,
-             QImage::Format_RGBA8888_Premultiplied
-  )
-      .copy();
-}
-
-void drawMark(QPainter &painter, int button, QRectF bounds)
-{
-  painter.save();
-  painter.translate(bounds.center());
-  painter.scale(bounds.width() / 16., bounds.height() / 16.);
-  QColor ink(0, 0, 0, 155);
-  painter.setPen(QPen(ink, 1.4, Qt::SolidLine, Qt::RoundCap));
-  if (button == MacWindowFrame::Close) {
-    painter.drawLine(QPointF(-3, -3), QPointF(3, 3));
-    painter.drawLine(QPointF(-3, 3), QPointF(3, -3));
-  } else if (button == MacWindowFrame::Minimize) {
-    painter.drawLine(QPointF(-4, 0), QPointF(4, 0));
-  } else {
-    painter.setPen(Qt::NoPen);
-    painter.setBrush(ink);
-    painter.drawPolygon(QPolygonF{{-3.6, -3.6}, {1.9, -3.6}, {-3.6, 1.9}});
-    painter.drawPolygon(QPolygonF{{3.6, 3.6}, {-1.9, 3.6}, {3.6, -1.9}});
-  }
-  painter.restore();
+  const QImage atlas(
+      reinterpret_cast<const uchar *>(raw.decoded.constData()), size.width(), size.height(), size.width() * 4,
+      QImage::Format_RGBA8888_Premultiplied
+  );
+  // The sheet must contain six visible controls with transparent margins.
+  // A badge, an empty image or an opaque rectangle cannot become a target.
+  const int side = frame.buttonPixels();
+  for (int column = 0; column < MacWindowFrame::Count; ++column)
+    for (int row = 0; row < 2; ++row) {
+      const QPoint tile(column * side, row * side);
+      const auto minimumAlpha = (frame.enabled & (1 << column)) ? 160 : 1;
+      if (qAlpha(atlas.pixel(tile)) > 64 || qAlpha(atlas.pixel(tile + QPoint(side / 2, side / 2))) < minimumAlpha)
+        return {};
+    }
+  return atlas.copy();
 }
 
 } // namespace
@@ -58,27 +47,30 @@ void Viewer::applyWindowFrame(const QJsonObject &metadata, QSizeF source, bool f
 {
   // Decide before the first native surface exists. Changing decorations on a
   // mapped Wayland toplevel can destroy the surface placed by the drag.
-  auto frame = MacWindowFrame::parse(metadata.value("macFrame"), source);
-  if (firstMetadata && frame) {
+  const auto frame = MacWindowFrame::parse(metadata.value("macFrame"), source);
+  if ((!firstMetadata && !m_macFrame) || (firstMetadata && !frame))
+    return;
+  auto buttons = frame ? nativeButtons(*frame, metadata.value("macButtonAtlas")) : QImage();
+  if (m_macFrame != frame || m_macButtons != buttons) {
+    m_pressedButton = m_hoverButton = -1;
+    // A new decoration cannot inherit a close request queued before the
+    // Mac confirmed focus on the old controls.
+    m_pendingInputs.removeIf([](const QJsonObject &input) { return input.value("kind") == "window-close"; });
+  }
+  if (buttons.isNull()) {
+    if (m_macFrame) {
+      m_macFrame->enabled = 0;
+      m_macButtons = {};
+    }
+    return;
+  }
+  if (firstMetadata) {
     setWindowFlag(Qt::FramelessWindowHint);
     setAttribute(Qt::WA_OpaquePaintEvent, false);
     setAttribute(Qt::WA_TranslucentBackground);
-  } else if (!m_macFrame) {
-    return;
   }
-  if (m_macFrame != frame) {
-    m_pressedButton = m_hoverButton = -1;
-    m_macButtons = {};
-    m_macFrame = frame;
-  }
-  if (!frame)
-    return;
-  if (metadata.contains("macButtons")) {
-    auto pixels = nativeButtons(*frame, metadata.value("macButtons"));
-    if (pixels.isNull())
-      m_pressedButton = m_hoverButton = -1;
-    m_macButtons = std::move(pixels);
-  }
+  m_macFrame = frame;
+  m_macButtons = std::move(buttons);
 }
 
 void Viewer::paintWindowFrame(QPainter &painter)
@@ -94,18 +86,25 @@ void Viewer::paintWindowFrame(QPainter &painter)
   painter.setClipPath(outline);
   painter.drawImage(source, m_image);
   if (!m_macButtons.isNull() && m_frameGeometry == m_geometry) {
-    painter.drawImage(QRectF(m_macFrame->strip()), m_macButtons);
-    if (m_hoverButton >= 0) {
-      for (int i = 0; i < MacWindowFrame::Count; ++i) {
-        if (!(m_macFrame->enabled & (1 << i)))
-          continue;
-        const QRectF button(m_macFrame->controls[i]);
-        if (i == m_pressedButton && i == m_hoverButton) {
-          painter.setPen(Qt::NoPen);
-          painter.setBrush(QColor(0, 0, 0, 52));
-          painter.drawEllipse(button);
-        }
-        drawMark(painter, i, button);
+    // Extend just the adjacent vertical slice of the live title bar. Its
+    // current tint, gradient and appearance follow the Mac on every frame.
+    const auto strip = m_macFrame->strip();
+    const auto sx = m_image.width() / m_source.width(), sy = m_image.height() / m_source.height();
+    const auto column = std::min(m_image.width() - 1, qRound((strip.right() + 2) * sx));
+    const auto row = std::min(m_image.height() - 1, qRound(strip.center().y() * sy));
+    const bool dark = m_image.pixelColor(column, row).lightness() < 128;
+    painter.drawImage(QRectF(strip), m_image, QRectF(column, strip.y() * sy, 1, strip.height() * sy));
+    const int side = m_macFrame->buttonPixels();
+    for (int i = 0; i < MacWindowFrame::Count; ++i) {
+      const QRectF button(m_macFrame->controls[i]);
+      const bool enabled = m_macFrame->enabled & (1 << i);
+      const QRectF normal(i * side, 0, side, side);
+      const auto alternate = normal.translated(0, side);
+      painter.drawImage(button, m_macButtons, !enabled && dark ? alternate : normal);
+      if (enabled && m_hoverButton >= 0) {
+        painter.setOpacity(i == m_pressedButton && i == m_hoverButton ? 1.0 : 0.72);
+        painter.drawImage(button, m_macButtons, alternate);
+        painter.setOpacity(1.0);
       }
     }
   }

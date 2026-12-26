@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include <QByteArray>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QRect>
@@ -37,6 +38,16 @@ struct MacWindowFrame
   {
     return controls[Close].united(controls[Minimize]).united(controls[Zoom]).adjusted(-4, -4, 4, 4);
   }
+  // Three columns of Retina images. The second row contains the pressed
+  // states, or the dark appearance for disabled controls.
+  int buttonPixels() const
+  {
+    return controls[Close].width() * 2;
+  }
+  QSize imageSize() const
+  {
+    return {Count * buttonPixels(), 2 * buttonPixels()};
+  }
   bool valid(QSizeF source) const
   {
     if (enabled < 0 || enabled > 7 || radius < 0 || radius > 24 || height() > 80 || height() >= source.height())
@@ -51,7 +62,7 @@ struct MacWindowFrame
     }
     const auto patch = strip();
     const QRectF bounds(QPointF(), source);
-    return patch.width() <= 86 && bounds.contains(QRectF(patch)) &&
+    return patch.width() <= 86 && patch.right() + 3 < source.width() && bounds.contains(QRectF(patch)) &&
            (!title || (title->isValid() && title->left() > patch.right() && title->top() >= 0 && title->bottom() < 80 &&
                        bounds.contains(QRectF(*title))));
   }
@@ -92,5 +103,11 @@ struct MacWindowFrame
   }
   bool operator==(const MacWindowFrame &) const = default;
 };
+
+#ifdef Q_OS_MACOS
+namespace native {
+QByteArray renderWindowButtons(const MacWindowFrame &frame);
+}
+#endif
 
 } // namespace deskflow::windowshare

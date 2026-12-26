@@ -551,19 +551,20 @@ QJsonObject macMetadata(int enabled = 7)
   auto description = metadata(1, 400, 300);
   const MacWindowFrame frame{{QRect(8, 8, 16, 16), QRect(31, 8, 16, 16), QRect(54, 8, 16, 16)}, enabled, 16, {}};
   description.insert("macFrame", frame.json());
-  QImage pixels(frame.strip().size() * 2, QImage::Format_RGBA8888_Premultiplied);
-  pixels.fill(Qt::white);
+  QImage pixels(frame.imageSize(), QImage::Format_RGBA8888_Premultiplied);
+  pixels.fill(Qt::transparent);
   QPainter paint(&pixels);
-  paint.scale(2, 2);
-  paint.translate(-frame.strip().topLeft());
   const std::array<QColor, 3> colors{Qt::red, Qt::yellow, Qt::green};
+  const int side = frame.buttonPixels();
   for (int i = 0; i < MacWindowFrame::Count; ++i) {
     paint.setBrush(colors[i]);
-    paint.drawEllipse(frame.controls[i]);
+    paint.drawEllipse(QRect(i * side + 2, 2, side - 4, side - 4));
+    paint.setBrush(colors[i].darker(150));
+    paint.drawEllipse(QRect(i * side + 2, side + 2, side - 4, side - 4));
   }
   paint.end();
   description.insert(
-      "macButtons",
+      "macButtonAtlas",
       QString::fromLatin1(
           QByteArray::fromRawData(reinterpret_cast<const char *>(pixels.constBits()), pixels.sizeInBytes()).toBase64()
       )
@@ -574,9 +575,15 @@ QJsonObject macMetadata(int enabled = 7)
 void testMacWindowFrame()
 {
   Recording recording;
-  auto initial = macMetadata();
-  initial.remove("macButtons");
-  Viewer viewer(1, 2, initial);
+  auto missing = macMetadata();
+  missing.remove("macButtonAtlas");
+  Viewer fallback(3, 4, missing);
+  check(!fallback.windowFlags().testFlag(Qt::FramelessWindowHint), "No decoration despite missing native buttons");
+  auto badge = macMetadata();
+  badge["macButtonAtlas"] = QString::fromLatin1(QByteArray(96 * 64 * 4, char(255)).toBase64());
+  Viewer placeholder(4, 5, badge);
+  check(!placeholder.localWindowFrameAt({16, 16}), "A rectangular badge became a clickable control");
+  Viewer viewer(1, 2, macMetadata());
   recording.attach(viewer);
   check(
       viewer.windowFlags().testFlag(Qt::FramelessWindowHint) && viewer.testAttribute(Qt::WA_TranslucentBackground),
@@ -593,9 +600,8 @@ void testMacWindowFrame()
   const auto release = [&](QPointF p) { mouse(viewer, QEvent::MouseButtonRelease, p, Qt::LeftButton, Qt::NoButton); };
   const QPointF red(16, 16), yellow(39, 16), green(62, 16), content(180, 120);
   press(red);
-  release(red);
   auto invalid = macMetadata();
-  invalid["macButtons"] = "AQID";
+  invalid["macButtonAtlas"] = "AQID";
   viewer.applyMetadata(invalid);
   press(red);
   release(red);
@@ -645,6 +651,13 @@ void testMacWindowFrame()
   );
   release(red);
   check(recording.count(MessageType::Input, "window-close") == 1, "Red click crossed an input preparation gate");
+
+  press(red);
+  release(red);
+  viewer.applyMetadata(macMetadata(6));
+  viewer.applyMetadata(macMetadata());
+  viewer.focusAcknowledged(9, recording.focusRequest());
+  check(recording.count(MessageType::Input, "window-close") == 1, "Red click crossed a change of window controls");
 
   auto malformed = macMetadata();
   auto frame = malformed["macFrame"].toObject();

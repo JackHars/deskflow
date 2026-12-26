@@ -1103,9 +1103,12 @@ bool Viewer::fencesPointer() const
 bool Viewer::fencesInput(const QJsonObject &input) const
 {
   const auto kind = input.value(QStringLiteral("kind")).toString();
+  if (kind == QStringLiteral("window-close"))
+    return fencesPointer() || !m_macFrame || m_macButtons.isNull() ||
+           !(m_macFrame->enabled & (1 << MacWindowFrame::Close));
   return ((m_inputPreparation || m_keyboardBinding) && kind == QStringLiteral("key")) ||
-         (fencesPointer() && (kind == QStringLiteral("button") || kind == QStringLiteral("move") ||
-                              kind == QStringLiteral("scroll") || kind == QStringLiteral("window-close")));
+         (fencesPointer() &&
+          (kind == QStringLiteral("button") || kind == QStringLiteral("move") || kind == QStringLiteral("scroll")));
 }
 
 bool Viewer::sendKeyboardRoute(const KeyboardRouteControl &control)

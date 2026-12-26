@@ -2,9 +2,11 @@
  * SPDX-FileCopyrightText: (C) 2026 Deskflow Contributors
  * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
  */
+#include "MacWindowFrame.h"
 #include "NativeApplicationStartup.h"
 #include <AppKit/AppKit.h>
 #include <QApplication>
+#include <QImage>
 #include <QTimer>
 #include <cstdio>
 #include <stdexcept>
@@ -14,6 +16,44 @@ void check(bool value, const char *message)
 {
   if (!value)
     throw std::runtime_error(message);
+}
+void checkNativeButtons()
+{
+  using namespace deskflow::windowshare;
+  const auto windows = NSApp.windows.count;
+  for (int enabled : {7, 1}) {
+    const MacWindowFrame frame{{QRect(18, 18, 16, 16), QRect(41, 18, 16, 16), QRect(64, 18, 16, 16)}, enabled, 16, {}};
+    const auto raw = native::renderWindowButtons(frame);
+    const auto size = frame.imageSize();
+    check(raw.size() == size.width() * size.height() * 4, "AppKit did not render its control sheet");
+    const QImage image(
+        reinterpret_cast<const uchar *>(raw.constData()), size.width(), size.height(), size.width() * 4,
+        QImage::Format_RGBA8888_Premultiplied
+    );
+    for (int i = 0; i < MacWindowFrame::Count; ++i) {
+      const QPoint origin(i * frame.buttonPixels(), 0);
+      const auto center = origin + QPoint(16, 16);
+      const auto normal = image.pixelColor(center);
+      const auto alternate = image.pixelColor(center + QPoint(0, 32));
+      check(
+          image.pixelColor(origin).alpha() < 64 && normal.alpha() > 0 && alternate.alpha() > 0 &&
+              image.pixelColor(origin + QPoint(0, 32)).alpha() < 64,
+          "AppKit control lost its transparent margins or visible center"
+      );
+      if (enabled & (1 << i))
+        check(
+            normal.alpha() >= 160 && alternate.alpha() >= 160 && normal.saturation() > 55 &&
+                normal.value() > alternate.value(),
+            "Missing native control color or pressed state"
+        );
+      else
+        check(
+            normal.saturation() < 35 && alternate.saturation() < 35 && normal != alternate,
+            "Missing disabled light and dark variants"
+        );
+    }
+  }
+  check(NSApp.windows.count == windows, "Rendering standard window controls created an AppKit window");
 }
 } // namespace
 
@@ -42,6 +82,7 @@ int main(int argc, char **argv)
       deskflow::windowshare::initializeNativeApplication();
       check(launches == 1, "Initializing again repeated AppKit launch");
 
+      checkNativeButtons();
       bool entered = false, launchedBeforeWork = false;
       QTimer::singleShot(0, &application, [&] {
         entered = true;
