@@ -5315,6 +5315,19 @@ struct NativeHost::Impl
       return NativeSourceReturnResult::Closed;
     }
     const Owner root{session, found->second->session.epoch};
+    if (windowDragDiagnosticsEnabled() && found->second->windowDrag &&
+        found->second->session.phase == Phase::Preparing) {
+      const auto &preview = *found->second;
+      windowDragDiagnostic(
+          "drag.rollback", "observed", "Returning a provisional window before commit",
+          {{"sample", preview.capture && preview.capture->lastSample.load() != 0},
+           {"firstFrame", preview.session.firstFrame},
+           {"painted", preview.windowDrag->paintedGeometry() == preview.session.geometry},
+           {"buttonUp", preview.dragRealRelease.has_value()},
+           {"releaseFrame", preview.dragReleaseFrameObserved},
+           {"relocating", preview.relocating}}
+      );
+    }
     if (found->second->session.phase != Phase::Returning)
       found->second->session.beginReturn();
     found->second->pendingChild.reset();
@@ -5974,12 +5987,18 @@ bool NativeHost::releaseWindowDrag(const WindowDragBinding &binding, const Windo
     if (!drag || drag->binding() != binding || entry->session.phase != Phase::Preparing)
       continue;
     const auto up = entry->dragRealRelease;
-    if (!up ||
-        release != WindowDragRelease{up->captureEpoch, up->sequence, up->sourceTime, up->window, up->eventNumber} ||
-        CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft))
+    const bool matched =
+        up && release == WindowDragRelease{up->captureEpoch, up->sequence, up->sourceTime, up->window, up->eventNumber};
+    if (!matched || CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft)) {
+      windowDragDiagnostic(
+          "drag.release-check", "rejected", "No matching released button at drop", {{"matched", matched}}
+      );
       return false;
-    if (!drag->release(binding, release))
+    }
+    if (!drag->release(binding, release)) {
+      windowDragDiagnostic("drag.release-check", "rejected", "Drop no longer belongs to the pending drag");
       return false;
+    }
     const Owner owner{id, entry->session.epoch};
     // Leave this IPC callback before revalidating the native pose. The proof
     // is the joined real up plus the current released HID state and exact
@@ -5991,18 +6010,29 @@ bool NativeHost::releaseWindowDrag(const WindowDragBinding &binding, const Windo
       const auto expected = item->identity;
       CF<AXUIElementRef> window(static_cast<AXUIElementRef>(CFRetain(item->window)));
       const QPointer<NativeHost> alive(this);
-      const auto actual = bounds(window.get());
+      AXError frameError = kAXErrorSuccess;
+      const auto actual = bounds(window.get(), {}, &frameError);
       const auto observed = identity(expected.id);
       if (!alive)
         return;
       item = m_impl->entry(owner.session, owner.epoch);
       if (!item || item->windowDrag != drag || !drag->current(binding))
         return;
-      if (!actual || !observed || observed->pid != expected.pid || observed->launch != expected.launch ||
-          !closeEnough(*actual, observed->frame) ||
-          CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft) ||
-          std::abs(actual->width - item->session.source.width) >= 0.25 ||
-          std::abs(actual->height - item->session.source.height) >= 0.25) {
+      const bool sameOwner = observed && observed->pid == expected.pid && observed->launch == expected.launch;
+      const bool sameFrame = actual && observed && closeEnough(*actual, observed->frame);
+      const bool sameSize = actual && std::abs(actual->width - item->session.source.width) < 0.25 &&
+                            std::abs(actual->height - item->session.source.height) < 0.25;
+      const bool pressed = CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft);
+      if (!sameOwner || !sameFrame || !sameSize || pressed) {
+        windowDragDiagnostic(
+            "drag.release-frame", "rejected", "Could not confirm the native window after release",
+            {{"axError", int(frameError)},
+             {"observed", bool(observed)},
+             {"sameOwner", sameOwner},
+             {"sameFrame", sameFrame},
+             {"sameSize", sameSize},
+             {"pressed", pressed}}
+        );
         cancelWindowDrag(binding);
         return;
       }
