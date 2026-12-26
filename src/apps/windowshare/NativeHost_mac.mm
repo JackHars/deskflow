@@ -1106,6 +1106,8 @@ struct Capture final : std::enable_shared_from_this<Capture>
   std::mutex mutex;
   NativeHost *receiver = nullptr; // mutex protects enqueue vs QObject destruction
   std::function<void(std::uint64_t, QByteArray)> frame;
+  // Installed before start, consumed only on the serial capture queue.
+  std::function<void(CVPixelBufferRef)> firstImage;
   std::function<void(QString)> error;
   std::deque<EncodedFrame> pending;
   std::size_t pendingBytes = 0;
@@ -1655,6 +1657,8 @@ bool modifier(CGKeyCode code)
   deskflow::windowshare::native::encodeImage(
       capture, image, false, CMSampleBufferGetPresentationTimeStamp(sample), CMSampleBufferGetDuration(sample)
   );
+  if (auto first = std::exchange(capture->firstImage, {}))
+    first(image);
 }
 @end
 
@@ -3380,50 +3384,47 @@ struct NativeHost::Impl
     return bytes;
   }
 
-  void snapshotButtons(const Entry &e, NativeHostLifecycle::Admission admitted)
+  void retainNativeButtons(const Entry &e, NativeHostLifecycle::Admission admitted)
   {
-    if (!e.macFrame || e.family || !e.shareable || !lifecycle->current(admitted))
+    if (!e.macFrame || e.family)
       return;
-    if (@available(macOS 14.2, *)) {
-      const auto capture = e.capture;
-      const auto strip = e.macFrame->strip();
-      const auto size = QSizeF(e.session.source.width, e.session.source.height);
-      const auto id = e.session.id, epoch = e.session.epoch, geometry = e.session.geometry;
-      auto filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:e.shareable];
-      auto config = [SCStreamConfiguration new];
-      config.width = e.pixelWidth;
-      config.height = e.pixelHeight;
-      config.showsCursor = NO;
-      config.ignoreShadowsSingleWindow = YES;
-      config.ignoreGlobalClipSingleWindow = YES;
-      config.includeChildWindows = NO;
-      config.pixelFormat = kCVPixelFormatType_32BGRA;
-      [SCScreenshotManager captureImageWithFilter:filter
-                                    configuration:config
-                                completionHandler:^(CGImageRef image, NSError *error) {
-                                  if (error || !image || capture->stopped)
-                                    return;
-                                  auto data = buttonImage(image, strip, size);
-                                  if (data.isEmpty())
-                                    return;
-                                  std::lock_guard lock(capture->mutex);
-                                  if (!capture->receiver || capture->stopped)
-                                    return;
-                                  QMetaObject::invokeMethod(
-                                      capture->receiver,
-                                      [this, capture, id, epoch, geometry, admitted, data = std::move(data)] {
-                                        auto *current = entry(id, epoch);
-                                        if (!current || current->capture != capture || capture->stopped ||
-                                            !lifecycle->current(admitted) || current->session.geometry != geometry ||
-                                            !current->macFrame || current->session.phase != Phase::Preparing)
-                                          return;
-                                        current->buttonPixels = data;
-                                        opened(*current);
-                                      },
-                                      Qt::QueuedConnection
-                                  );
-                                }];
-    }
+    const auto weak = std::weak_ptr(e.capture);
+    const auto strip = e.macFrame->strip();
+    const auto size = QSizeF(e.session.source.width, e.session.source.height);
+    const auto id = e.session.id, epoch = e.session.epoch, geometry = e.session.geometry;
+    e.capture->firstImage = [this, weak, id, epoch, geometry, admitted, strip, size](CVPixelBufferRef image) {
+      @autoreleasepool {
+        const auto capture = weak.lock();
+        if (!capture || capture->stopped || capture->geometry != geometry)
+          return;
+        // Use the already-authorized stream's first sample. Starting a second
+        // capture here can stall the edge handoff or race the sharing badge.
+        CGImageRef source = nullptr;
+        const auto status = VTCreateCGImageFromCVPixelBuffer(image, nullptr, &source);
+        CF<CGImageRef> owned(source);
+        if (status || !source)
+          return;
+        auto data = buttonImage(source, strip, size);
+        if (data.isEmpty())
+          return;
+        std::lock_guard lock(capture->mutex);
+        if (!capture->receiver || capture->stopped)
+          return;
+        QMetaObject::invokeMethod(
+            capture->receiver,
+            [this, capture, id, epoch, geometry, admitted, data = std::move(data)] {
+              auto *current = entry(id, epoch);
+              if (!current || current->capture != capture || capture->stopped || !lifecycle->current(admitted) ||
+                  current->session.geometry != geometry || !current->macFrame ||
+                  (current->session.phase != Phase::Preparing && current->session.phase != Phase::Remote))
+                return;
+              current->buttonPixels = data;
+              opened(*current);
+            },
+            Qt::QueuedConnection
+        );
+      }
+    };
   }
   QJsonObject metadata(const Entry &e) const
   {
@@ -4082,7 +4083,7 @@ struct NativeHost::Impl
     auto *stillOpen = entry(session, epoch);
     if (!stillOpen)
       return;
-    snapshotButtons(*stillOpen, admitted);
+    retainNativeButtons(*stillOpen, admitted);
     if (!stillOpen->windowDrag)
       return startStream(stillOpen->stream, capture);
     // SCStream construction can block longer than the drag heartbeat. Keep
