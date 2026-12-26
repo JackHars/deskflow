@@ -1,5 +1,30 @@
 # Seamless Windows work state
 
+## Mac top-edge drag on the real Ubuntu desktop — 2026-12-26 UTC
+
+Runtime `4adf6b78e` and test-only follow-up `5ee434ca5` continue
+`feature/seamless-windows`. Five supervised automated drops succeeded on
+the paired desktops with the same binaries and fixture. The left and right
+Ubuntu displays both received the window. Reversing a held drag cancelled
+the preview before release. All six runs restored the ordinary connection,
+removed the test display and finished with an empty recovery journal.
+The last two drops also exercised the installed local launch command.
+See [TESTING.md](TESTING.md) for exact evidence and the status of H07.
+
+The regular installation is unchanged. The local test configuration has
+Ubuntu above Mac, holding enabled, no automatic export and no clipboard
+sharing. Start the separate paired session, wait for readiness, then drag
+the center of an ordinary Mac title bar up. Hold through the first visible
+preview before releasing. Allow the source to move and the cursor to switch
+before sending another input. Stop returns shared windows to the Mac.
+
+The fixes cover local dispatch ordering, the menu-bar clamp, delayed
+ScreenCaptureKit startup, continuous pre-paint movement and constrained
+Mutter placement. The first paint still gates movement withholding. A
+release before readiness stays local. No release is synthesized. Versions
+prior to private v11 do not interoperate with this pair. Interactive return,
+arbitrary app compatibility, scroll and key-repeat acceptance remain open.
+
 ## Reject unusable setup folders before readiness — 2026-10-23
 
 Preparing matching packages exposed an actual setup error: the proposed Ubuntu

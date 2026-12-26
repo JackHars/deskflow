@@ -4,7 +4,7 @@
 # H07: ordinary titlebar dragging in both directions
 
 **Automated outbound transfer and cancellation passed on the actual desktops.**
-Three supervised AppKit drops reached the two Ubuntu monitors. A fourth
+Five supervised AppKit drops reached the two Ubuntu monitors. Another
 gesture crossed back while held and cancelled before the original release.
 The driver generated the input. See the [evidence and limits](../../TESTING.md)
 for the separate physical result. Obtain fresh permission immediately before

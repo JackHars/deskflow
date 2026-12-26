@@ -4,6 +4,122 @@ SPDX-License-Identifier: MIT
 -->
 # Seamless Windows: cloud results and local verification
 
+## Mac top edge to the Ubuntu desktop — 2026-12-26 UTC
+
+**Five automated drops and one held cancellation passed on the paired
+desktops.** This is the outbound part of [H07](deploy/windowshare/h07-edge-drag.md).
+The input driver generated the gesture. The human gesture, interactive
+drag-back and full H07 matrix remain open. Earlier entries describe earlier
+builds. H04 automatically exports its source and cannot establish this result.
+
+### How to repeat the outbound gesture
+
+With Ubuntu above the Mac, start the paired test session and wait for the
+holding display and both authenticated connections. Use a normal, small
+window. Grab a blank spot near the middle of its title bar and drag up through
+the top edge. Keep holding and moving until the live preview appears on
+Ubuntu. Move into place and release once. Pause until the cursor switches.
+Pull back across the edge **while held** to cancel. Control+Option+Shift+Left
+returns the pointer. Stopping the session restores shared windows.
+
+The local launcher waits for confirmation before pausing the ordinary pair.
+It verifies the Host and GNOME Viewer before showing Ready. Return in the
+launcher stops the pair and resumes regular Deskflow. These controls are
+specific to the installed pair. The generic profile runner still leaves
+ordinary Deskflow under manual control.
+
+### Desktop evidence
+
+Runtime `4adf6b78ee44693686b839a9817f3847cdd846fa`, private protocol v11.
+The Mac ran 26.1 on Intel with Qt 6.8.3 and a 1440×900 display at 2×.
+Ubuntu 26.04.1 ran Wayland, GNOME 50.1, Mutter 50.1-0ubuntu2.2 and Qt 6.10.2.
+The two logical outputs were 1920×1080 at (0,0), scale 1, and 2580×1080
+at (1920,680), scale 4/3. The layout includes a gap at the lower left.
+The previous disabled provider was backed up before installation. The
+replacement reported ready without a logout. Separate profiles had holding
+enabled, reciprocal edges, clipboard sharing off and automatic export off.
+
+Each supervised run created a 560×334 AppKit window **after** connection,
+with a separate local control window. The driver held the native title bar,
+crossed the Mac menu bar, continued moving through startup, waited for the
+first accepted paint and resumed motion. Times are from Begin to first
+accepted preview and from Drop request to journaled source commit. The
+coordinates are the actual Core switch points in Ubuntu desktop space.
+
+| Run | Gesture | First preview | Ubuntu point | Final paint / placement revision | Drop to commit |
+| --- | --- | ---: | --- | --- | ---: |
+| drag32 | Right | 1288 ms | 3326,859 | 80 / 44 | 682 ms |
+| drag33 | Pull back while held | 1002 ms | No switch | Cancelled before up | — |
+| drag34 | Left | 951 ms | 1176,571 | 88 / 47 | 389 ms |
+| drag35 | Center | 1301 ms | 2251,1057 | 40 / 19 | 608 ms |
+| drag36 | Installed launcher | 748 ms | 2251,985 | 46 / 23 | 327 ms |
+| drag37 | Installed launcher | 739 ms | 2251,985 | 46 / 26 | 342 ms |
+
+- For each run, one HID down/up pair matched one AppKit down/up pair on
+  the same source window. macOS also annotated target routing after the
+  original up. The verifier checked the actual recipient, native event
+  number and timing independently of the number of annotations.
+- Each drop had a fresh 562×374 Viewer placement and paint, one source
+  commit and one Core switch with a corresponding Ubuntu entry. The same
+  source was entirely on the private 4096×4096 display, with the original
+  frame and window identity in the recovery journal. It stayed there for
+  at least two seconds after switching. In drag33 the source was restored
+  555 ms before up, with no drop request, commit or switch.
+- Graceful peer shutdown used private IPC. The source returned to the exact
+  recorded release frame with focus, the private display disappeared, the
+  journal was empty and the original port 24800 connection was established
+  again. Both test processes exited successfully. In drag36 the test closed
+  its pseudo-terminal before reading the last line. The retained native
+  logs confirmed transfer and restoration. Keeping the terminal open through
+  the last read in drag37 also confirmed the launcher exit and message.
+- A faster release before the first paint in drag31 stayed local. The test
+  makes no claim about arbitrary application chrome, simultaneous windows,
+  scroll timestamps, held key repeat or the rest of the physical matrix.
+
+Local evidence is under the ignored `build/outbound-1icDFBCD/` folder.
+`verify-latest.py` checks the native receipts, journals, frames and both
+session logs and produces `outbound-results.json`. The launcher checks
+also retain the terminal transcript. No signed Mac application or private
+profile is distributed with these results.
+
+| Component | SHA-256 |
+| --- | --- |
+| Mac Core | `07844f044af029aaee5849c880400eb10ba3afa77d95b97c82a5bbe52020d9b6` |
+| Mac Host | `5d4cb3089c517862ce48d7c21ff8bc05c60ad95e4d46efc52538e0d0eac8c6e5` |
+| Mac holding helper | `423ab7d93e00f611796113bf7594c8be67dcce3efab0396de2e59d82e2553f78` |
+| AppKit fixture | `a9b8752bcea6de9284a16eb8330397452841d6ce0298bd82e7d9907546ab25a8` |
+| Gesture driver | `eeb25afef6e013f2fbc1742ee0988cf9844d32db9861eb8b73d4ab85434a6067` |
+| Ubuntu Core | `304c8a4044207cec6d1bf8766b7651803849ee957a5053523c61647b6a3ae6c9` |
+| Ubuntu Viewer | `d2c244c01f6fcff61e45888794f7f1b797005aa821668431f87f6c5cd5f8e5b3` |
+| Ubuntu package | `868f11363fdc6c7e860d596e2bdda15d437a728a23875b8df423ab911122d75e` |
+| GNOME provider revision | `5056102427fa435686be18b85416cfec209df01a1a6a9cdd8689d8fca3b3afed` |
+| Isolated Ubuntu test image | `ba55e77da945084b3c97d90e566e80b3d45b8ad803aceac66f7427130750be27` |
+
+### Regression checks
+
+- The original Server test lost the held release. The pre-paint tests
+  reproduced two failures with continuing movement. After the fixes the
+  Server suite and the five focused preview checks passed. A later run
+  exposed a slow inventory of unrelated windows during a held preview.
+  The Host defers that inventory until the drop check and still verifies
+  the source throughout. The heartbeat and release deadlines are unchanged.
+- Mac passed eight focused input and drag suites, two native preview and
+  recovery suites, seven bridge and application suites including both TLS
+  backends, ten integration suites and five suites with sharing disabled.
+  The modifier conversion checks, signed package startup and packaged
+  Viewer reconnect checks passed.
+  Eleven supporting Python suites ran 329 cases with two platform skips.
+- Ubuntu passed 33 application and 11 integration suites, 70 setup and
+  packaging cases, and 17 sanitizer checks each under GCC and Clang.
+  The Viewer reconnect, isolated GNOME and X11 checks passed along with
+  293 supporting Python tests. With sharing disabled, five ordinary suites
+  passed and EventQueueTests passed again under ASan and UBSan.
+  The isolated GNOME 50 Viewer fixture with Mutter 50.1-0ubuntu2.5 also
+  confirmed native placement at the lower edge, fresh paint and recheck.
+  The Bridge fixture now exercises the top grip in `5ee434ca5`. That commit
+  changes tests only. GitHub rejected workflow dispatch with HTTP 422
+  because Actions was disabled for the repository. These results are local.
+
 ## Setup-folder readiness and matching packages — 2026-10-23
 
 `build/profile-path-_x1syhk1/` retains the setup-path regression. The actual
@@ -5743,7 +5859,7 @@ must add exact commands/options for new code and harnesses before hand-back.
 | H04 | Exercise actual production original route and native drain with delayed compositor/Qt processing. Verify no legacy duplicate, exact owner through reentry/focus changes and safe failure on timeout/loss. Test emergency chord before/while/after active input and after capture continuity failure. | NOT_RUN |
 | H05 | Use both physical monitors with mixed compositor scaling, negative coordinates, different relative layouts, resize and output disconnect. Validate both destinations, edges, letterboxing, occlusion and correct source points. If only one monitor is connected, leave two-monitor cases unrun. | NOT_RUN |
 | H06 | Export multiple windows from same/different apps; hold sources on the helper display, overlap remote/local windows, switch focus, resize/minimize/close viewers. Verify continued source capture, exact input owner and per-window restoration after helper loss. | NOT_RUN |
-| H07 | Follow [h07-edge-drag.md](deploy/windowshare/h07-edge-drag.md). Drag a real source window across a configured edge, continue/release the drag on Ubuntu, then drag back. Verify first-frame transfer, source location/focus, single button-up ownership and rollback for canceled drag/disconnect/layout change at each transfer phase. | NOT_RUN |
+| H07 | Follow [h07-edge-drag.md](deploy/windowshare/h07-edge-drag.md). Drag a real source window across a configured edge, continue/release the drag on Ubuntu, then drag back. Verify first-frame transfer, source location/focus, single button-up ownership and rollback for canceled drag/disconnect/layout change at each transfer phase. | NOT_RUN (human). Automated outbound and held cancellation passed on 2026-12-26 UTC. |
 | H08 | Test native dialogs, modal child windows, popup/context menus, browser and Electron app. Check intended window association, stacking, focus and input targeting; no unrelated application receives an event. Record app/OS versions. | NOT_RUN |
 | H09 | Verify copy/paste directions and focus policy; modifiers, shortcuts, key repeat, Unicode/composition and both scroll axes/momentum. Check clipboard feedback and unsupported IME behavior. | NOT_RUN |
 | H10 | Terminate only recorded owned experimental processes at defined host/core/viewer/helper stages; test connection loss and sleep/wake. Confirm automatic/journal recovery, no orphan display/process, no stuck input and no changes to ordinary Deskflow. | PARTIAL — four c319 no-input actual-desktop fault diagnostics restore exact source/frame/journal and clean up owned processes. They do not qualify changed binaries or establish held-input release, connection-loss/sleep-wake behavior or human restoration observations. See current evidence above. |

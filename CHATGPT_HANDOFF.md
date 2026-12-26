@@ -4,6 +4,37 @@ SPDX-License-Identifier: MIT
 -->
 # Deskflow Seamless Windows: cloud implementation handoff
 
+## Mac top edge to Ubuntu above — 2026-12-26 UTC
+
+Start with runtime `4adf6b78e` and the Bridge regression in `5ee434ca5`.
+The October Ubuntu support request was approved. The old disabled extension
+was backed up and replaced, and the provider is enabled and ready. The new
+experimental packages have separate paired profiles. Use the installed
+builds and private protocol v11 on both ends. Keep regular Deskflow available
+outside a sharing session. The development-signed Mac build is local only.
+
+Five automated title-bar drops and a pull-back cancellation passed on the
+actual two-monitor Ubuntu desktop. Two drops used the installed launcher.
+The source was created after connection.
+Each run used the configured edge with automatic export off. The same
+AppKit window received its own press and release. Each successful drop
+produced a placed, painted preview, moved the source to the holding display
+and switched ordinary Core routing. Disconnect returned the window to its
+observed local frame. See [verification](TESTING.md) for evidence and limits.
+The local launcher is in the user's Applications folder under Deskflow
+Local Test. Start Window Sharing.command and Instructions.txt belong
+together. The launcher is paired to this installation and its regular
+Deskflow connection. GitHub Actions was disabled during verification.
+
+The next physical check is the same ordinary top-edge drag with a human
+holding the button through the first preview. Get fresh approval immediately
+before launching a supervised human test. Keep Start and Stop on the Mac.
+Never infer permission from earlier supervised runs. Interactive drag-back
+is deferred. Repeat, scroll and other application title bars still need work.
+The October setup and permission notes below are historical.
+
+## October 2026 handoff
+
 Current priority (2026-10-23): ordinary titlebar drag through the **top edge of
 the Mac display onto Ubuntu above it**. The user puts interactive drag-back to
 Mac last. Preserve automatic source restoration on Stop/failure and cancellation.
