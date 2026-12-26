@@ -112,7 +112,7 @@ enum class LocalInputPhase
   Active
 };
 // Wire capabilities describe code support, never provider readiness/authority.
-// Every v10 endpoint supports keyboard leases; full-input and mapped delivery
+// Every v11 endpoint supports keyboard leases; full-input and mapped delivery
 // are separately negotiated. Mapped delivery additionally requires full input.
 inline constexpr std::uint64_t localInputKeyboardCapability = 1, localInputFullCapability = 2,
                                localInputMappedCapability = 4, localInputWindowPointerCapability = 8,
@@ -154,7 +154,7 @@ class LocalInputChannel final : public QObject
   friend struct LocalInputChannelTestAccess;
 
 public:
-  static constexpr std::uint16_t version = 10;
+  static constexpr std::uint16_t version = 11;
   static constexpr qsizetype headerBytes = 52, maxPayloadBytes = 320, maxQueueBytes = 16 * 1024;
   static constexpr qsizetype offerPayloadBytes = 128, leasePayloadBytes = 192, maxOriginalPayloadBytes = 244;
   static constexpr qsizetype mappedPointBytes = 40, maxMappedOriginalPayloadBytes = 284;

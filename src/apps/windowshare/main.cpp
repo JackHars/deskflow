@@ -9,6 +9,7 @@
 #include "LocalInputMapping.h"
 #include "LocalWindowDrag.h"
 #include "NativeApplicationStartup.h"
+#include "WindowDragDiagnostics.h"
 #if defined(__APPLE__) && !defined(WINDOWSHARE_BRIDGE_TEST)
 #include "RecoveryWatchdog.h"
 #endif
@@ -348,6 +349,12 @@ public:
     updateControls();
   }
   std::function<void()> onQuitRequested;
+  std::function<void()> onWindowDragAvailable;
+  void prepareWindowDragDisplay()
+  {
+    if (m_native && !m_initialWindow && m_windowDragMotionCapable && authenticatedPeerObservation())
+      m_native->prepareWindowDragDisplay();
+  }
   bool nativeWindowDragAvailable() const
   {
 #ifdef WINDOWSHARE_VIEWPORT_ENDPOINT
@@ -388,6 +395,12 @@ public:
     return m_hostDrag.has_value();
   }
   std::function<void(const WindowDragBinding &, const WindowDragPreviewReply &)> onWindowDragPreview;
+  std::optional<std::int32_t> topWindowGripY(const WindowDragBinding &binding) const
+  {
+    if (!m_native || !m_hostDrag || m_hostDrag->binding != binding || m_hostDrag->release)
+      return {};
+    return m_native->topWindowGripY(binding);
+  }
   std::function<void(std::uint32_t, Owner, const WindowDragMove &)> onWindowMove;
   std::function<void(const WindowDragBinding &)> onWindowDragCommitted, onWindowDragCancelled;
   bool
@@ -427,6 +440,18 @@ public:
     }
     if (!m_hostDrag || m_hostDrag->binding != binding || !m_windowDragMotionCapable)
       return;
+    // A local held command after the first matched paint authorizes one
+    // grip adjustment. A remote packet never supplies a Mac cursor point.
+    if (!m_hostDrag->gripRetained && m_hostDrag->painted && command.side == WindowDragEdgeSide::Top &&
+        (command.kind == LocalWindowDrag::Kind::Motion || command.kind == LocalWindowDrag::Kind::Hold)) {
+      const QPointer<Bridge> alive(this);
+      const bool retained = m_native && m_native->retainTopWindowGrip(binding);
+      if (!alive || !m_hostDrag || m_hostDrag->binding != binding)
+        return;
+      if (!retained)
+        return cancelWindowDrag(binding);
+      m_hostDrag->gripRetained = true;
+    }
     const auto owner = m_hostDrag->owner;
     const auto anchor = m_dragAnchors.find(owner.session);
     const auto geometry = m_hostGeometries.find(owner.session);
@@ -1915,6 +1940,8 @@ private:
       updateClipboard(true);
       updateControls();
       status("Connected to approved peer — window sharing enabled");
+      if (onWindowDragAvailable)
+        onWindowDragAvailable();
       return;
     }
     if (packet.type == MessageType::ClipboardText) {
@@ -1990,6 +2017,16 @@ private:
       if (reply.command.sequence != command.sequence)
         return; // A coalesced older position cannot acknowledge the current drop.
       require(reply.command.samePosition(command), "Window drag preview reply changed its position");
+      if (windowDragDiagnosticsEnabled() &&
+          (!m_hostDrag->painted || !reply.ok || reply.command.kind == WindowDragPreviewCommand::Kind::Drop))
+        windowDragDiagnostic(
+            "drag.preview", reply.ok ? "accepted" : "refused", "Matched the viewer placement reply",
+            {{"drop", reply.command.kind == WindowDragPreviewCommand::Kind::Drop},
+             {"paint", QString::number(reply.paint)},
+             {"placement", qint64(reply.placement)},
+             {"width", reply.frame.width()},
+             {"height", reply.frame.height()}}
+        );
       const auto binding = m_hostDrag->binding;
       const QPointer<Bridge> alive(this);
       if (reply.ok && reply.command.kind == WindowDragPreviewCommand::Kind::Drop) {
@@ -2247,12 +2284,12 @@ private:
         controller = new WindowDragPreviewController(
             {[target]() -> std::optional<WindowDragPreviewController::Paint> {
                const auto paint = target ? target->waylandDragTarget() : std::nullopt;
-               if (!paint || !target->provisionalWindowDrag())
+               if (!paint || !target->provisionalWindowDrag() || !target->windowHandle())
                  return {};
-               return WindowDragPreviewController::Paint{
-                   paint->windowAssociation, paint->geometry, target->framePaintSerial(), paint->surfaceIncarnation,
-                   target->size()
-               };
+               return WindowDragPreviewController::Paint::fromWindow(
+                   *target->windowHandle(), paint->windowAssociation, paint->geometry, target->framePaintSerial(),
+                   paint->surfaceIncarnation
+               );
              },
              [target] {
                if (target)
@@ -2522,6 +2559,7 @@ private:
     std::optional<WindowDragPreviewReply> painted;
     std::optional<WindowDragRelease> release;
     bool dropAccepted = false;
+    bool gripRetained = false;
   };
   std::optional<HostDrag> m_hostDrag;
   std::map<std::uint64_t, std::uint64_t> m_mediaRecoveryRequests;
@@ -2844,6 +2882,17 @@ int main(int argc, char **argv)
                                   lease.focusRevision,          lease.geometryRevision,        lease.scope};
     };
     if (coreInput && hosting && !inputBootstrap.peerPolicy().empty()) {
+      // Library admission and peer negotiation can finish in either order.
+      // Only the explicitly enabled, paired Core session owns an idle display.
+      bridge.onWindowDragAvailable = [&] {
+        const auto proof = inputAdmission ? inputAdmission->proof() : std::nullopt;
+        if (proof && proof->live() && coreInput->supportsWindowDrag())
+          bridge.prepareWindowDragDisplay();
+      };
+      QObject::connect(&inputAdmissionTimer, &QTimer::timeout, &bridge, [&] {
+        if (!inputAdmissionTimer.isActive() && bridge.onWindowDragAvailable)
+          bridge.onWindowDragAvailable();
+      });
       windowDrag = std::make_unique<LocalWindowDragHost>(
           *coreInput, inputBootstrap.peerPolicy(),
           LocalWindowDragHost::Providers{
@@ -2862,7 +2911,8 @@ int main(int argc, char **argv)
               [&](const WindowDragBinding &binding, const LocalWindowDrag &command, const WindowDragRelease &release) {
                 return bridge.dropWindowDrag(binding, command, release);
               },
-              [&](const WindowDragBinding &binding) { bridge.finishWindowDrag(binding); }
+              [&](const WindowDragBinding &binding) { bridge.finishWindowDrag(binding); },
+              [&](const WindowDragBinding &binding) { return bridge.topWindowGripY(binding); }
           }
       );
       bridge.onWindowMove = [&windowDrag](std::uint32_t window, Owner owner, const WindowDragMove &move) {
@@ -2993,6 +3043,7 @@ int main(int argc, char **argv)
       if (windowDrag)
         windowDrag->stop();
       bridge.onWindowMove = {};
+      bridge.onWindowDragAvailable = {};
       bridge.onWindowDragPreview = {};
       bridge.onWindowDragCommitted = {};
       bridge.onWindowDragCancelled = {};

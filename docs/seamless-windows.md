@@ -1,5 +1,22 @@
 # Experimental window sharing
 
+## Drag a Mac window up to Ubuntu
+
+Use paired experimental builds with private protocol v11 and the
+[Ubuntu-above-Mac layout](../deploy/windowshare/seamless-profile.md).
+Wait for both endpoints to connect and finish setup. Grab an ordinary Mac
+window by the middle of its title bar and drag through the Mac's top edge.
+Keep holding until the live window appears on Ubuntu. Move it into place,
+release once and pause briefly while Deskflow switches the pointer.
+
+The application continues running on the Mac. Stop sharing to bring its
+window back. Pulling back across the entry edge before release cancels a
+preview. A quick release before the first preview keeps the window local.
+See the [test record](../TESTING.md) for the exact machines, build and
+remaining physical checks. Interactive drag-back is deferred.
+
+## Earlier implementation notes
+
 The October 19 test-fixture update makes input effects visible: a held-X
 repeat meter, click counter, drag/drop puck and scroll grid. Practice and
 Recording have separate checklists and clear countdowns. An empty recording
@@ -125,11 +142,10 @@ exact native preview placement/paint, real-release/drop joining, durable source
 relocation and ordinary Core cursor transfer. Mac and isolated Ubuntu tests
 pass, including actual GNOME native-window continuity across commit. Ordinary
 Ubuntu-to-Mac return joins native/Core release before journaled restoration.
-Physical H07 remains open. The user deferred
-physical testing; see the newest `TESTING.md` and `WORK_STATE.md` entries.
+Physical H07 remains open. See the newest `TESTING.md` and `WORK_STATE.md` entries.
 
 The configured Mac Core now connects original captured input to the exact
-exported source through the production coordinator. Private protocol v10 and
+exported source through the production coordinator. Private protocol v11 and
 Core IPC5 retain the authenticated selections, full forwarding gate, native
 queue seal, mapped point/deadline and completed cleanup. Up to 16 independently
 mapped records share one closed prefix; held input survives point expiry while

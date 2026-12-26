@@ -4,6 +4,7 @@
  */
 #include "LocalWindowDragCoordinator.h"
 #include "LifecycleDiagnostics.h"
+#include "WindowDragDiagnostics.h"
 #include <QPointer>
 #include <QThread>
 #include <utility>
@@ -59,6 +60,13 @@ struct LocalWindowDragCore::State
   QTimer timer;
   bool stopped = false, checking = false, holding = false, upMatched = false, upRouted = false, transferring = false;
   std::uint64_t next = 0, lastBoundary = 0, nativeThrough = 0;
+  std::uint8_t topInset = 0;
+  struct TopPressure
+  {
+    std::uint64_t sequence;
+    std::int32_t y;
+  };
+  std::optional<TopPressure> pressure;
   std::optional<WindowDragEdgeCandidate> candidate;
   std::optional<WindowDragEdgeMailbox::Observation> returnBoundary;
   std::optional<OriginalInputCaptured> returnDown;
@@ -93,6 +101,7 @@ struct LocalWindowDragCore::State
   void motionOff()
   {
     holding = false;
+    topInset = 0;
     const auto callback = providers.cancelMotion;
     try {
       if (callback)
@@ -109,11 +118,21 @@ struct LocalWindowDragCore::State
     upMatched = upRouted = transferring = false;
     gateLost = {};
     nativeThrough = 0;
+    pressure.reset();
     motionOff();
   }
   void cancel()
   {
     const auto old = sent;
+    if (old && windowDragDiagnosticsEnabled())
+      windowDragDiagnostic(
+          "drag.cancel", "observed", "Core relinquished the prepared drag",
+          {{"holding", holding},
+           {"released", bool(released)},
+           {"matched", upMatched},
+           {"routed", upRouted},
+           {"transferring", transferring}}
+      );
     reset(); // Revoke before calling a borrowed provider or channel callback.
     if (old && providers.mailbox)
       providers.mailbox->cancelRelease(old->boundary);
@@ -229,6 +248,7 @@ struct LocalWindowDragCore::State
     if (sent && candidate && candidate->boundary.generation() != value->boundary.generation())
       cancel();
     if (!admitted()) {
+      windowDragDiagnostic("drag.begin", "refused", "Core admission unavailable");
       cancel();
       return;
     }
@@ -243,6 +263,7 @@ struct LocalWindowDragCore::State
       lastBoundary = value->boundary.generation();
       candidate = value;
       deadline = Clock::now() + WindowDragTransaction::dragBudget;
+      windowDragDiagnostic("drag.begin", "requested", "Requesting a native window preview");
       send(command(*value, ++next, *peer));
       return;
     }
@@ -306,10 +327,32 @@ struct LocalWindowDragCore::State
       return cancel();
     if (record.sequence <= sent->sequence)
       return; // Captures already used by the boundary join.
-    if (released)
+    if (released) {
+      windowDragDiagnostic("drag.release", "superseded", "A later input reached the capture source");
       return cancel(); // A newer interaction cannot inherit a pending drop.
+    }
     if (const auto *motion = std::get_if<OriginalInputMotion>(&record.payload)) {
       const bool queuedNative = !value.windowDragMotionHeld && record.sequence <= nativeThrough;
+      const bool preparingTop = !holding && !sent->returnOffer && sent->side == WindowDragEdgeSide::Top &&
+                                sent->sourceY == sent->source.y && canHoldMotion();
+      if (preparingTop) {
+        // The mapped native cursor can move horizontally along the top, but
+        // y is clamped to the edge until the first paint. Retain just the
+        // vertical distance from the same raw stream. Do not move the preview
+        // or withhold AppKit events before that exact acknowledgement.
+        if (value.windowDragMotionHeld || motion->dragButton != 0 || motion->dy > 0 ||
+            value.translation.stamp != OriginalInputStamp{record.epoch, record.sequence, 0} ||
+            value.translation.parts > 1 || (pressure && record.sequence <= pressure->sequence) ||
+            (record.flags & (originalKey::shiftFlag | originalKey::controlFlag | originalKey::optionFlag |
+                             originalKey::commandFlag | originalKey::functionFlag)))
+          return cancel();
+        const auto y = std::int64_t(pressure ? pressure->y : sent->destinationY);
+        const auto dy = std::max(std::int64_t(INT32_MIN), motion->dy);
+        pressure = TopPressure{
+            record.sequence, static_cast<std::int32_t>(std::max(std::int64_t(sent->destination.y), y + dy))
+        };
+        return;
+      }
       if (!value.windowDragMotionHeld && !queuedNative) {
         if (holding) {
           lifecycleDiagnostic(
@@ -421,7 +464,19 @@ struct LocalWindowDragCore::State
     drop.kind = LocalWindowDrag::Kind::Drop;
     drop.releaseSequence = released->input.record.sequence;
     drop.releaseTime = released->input.record.sourceTimestampNs;
+    windowDragDiagnostic("drag.drop", "requested", "Release and route evidence matched");
     send(drop);
+  }
+  bool prepareTop()
+  {
+    const auto prepare = providers.prepareTop;
+    const auto request = *sent;
+    try {
+      return prepare && prepare({request.captureEpoch, request.pressSequence, 1}, request.source.y, topInset) &&
+             !stopped && sent && sent->sameDrag(request);
+    } catch (...) {
+      return false;
+    }
   }
   void status(const LocalWindowDragStatus &value)
   {
@@ -437,12 +492,22 @@ struct LocalWindowDragCore::State
     expected.kind = value.command.kind;
     if (expected != value.command || !admitted() || Clock::now() >= deadline)
       return cancel();
+    if (value.kind == LocalWindowDragStatus::Kind::TopGrip) {
+      if (holding || released || topInset || !contextCurrent() || !validLocalWindowDragStatus(value))
+        return cancel();
+      topInset = value.topInset;
+      if (!prepareTop())
+        return cancel();
+      windowDragDiagnostic("drag.top", "prepared", "Retained the local title bar during preview startup");
+      return;
+    }
     if (value.kind == LocalWindowDragStatus::Kind::Ready) {
       if (holding || released || !canHoldMotion())
         return;
       if (!contextCurrent())
         return cancel();
       holding = true; // Reserve before an injected provider can destroy us.
+      topInset = 0;
       const auto requested = *sent;
       const auto arm = providers.armMotion;
       std::optional<OriginalInputStamp> armed;
@@ -467,6 +532,13 @@ struct LocalWindowDragCore::State
         auto latest = command(*candidate, sent->drag, sent->windowSharePin);
         if (!sent->sameDrag(latest) || latest.sequence > nativeThrough)
           return cancel();
+        if (pressure) {
+          if (pressure->sequence > nativeThrough)
+            return cancel();
+          latest.sequence = std::max(latest.sequence, pressure->sequence);
+          latest.destinationY = pressure->y;
+          pressure.reset();
+        }
         if (latest.sequence > sent->sequence) {
           latest.kind = LocalWindowDrag::Kind::Motion;
           send(latest);
@@ -504,12 +576,16 @@ struct LocalWindowDragCore::State
       return cancel();
     if (transferring)
       return; // Server may be inside the synchronous selection transition.
-    if (!contextCurrent())
+    if (!contextCurrent()) {
+      windowDragDiagnostic("drag.context", "lost", "The original route or boundary is no longer current");
       return cancel();
+    }
     if (released) {
       tryDrop();
       return;
     }
+    if (topInset && !prepareTop())
+      return cancel();
     if (holding) {
       const auto refresh = providers.refreshMotion;
       bool refreshed = false;
@@ -545,7 +621,7 @@ struct LocalWindowDragCore::State
 LocalWindowDragCore::LocalWindowDragCore(
     LocalInputChannel &channel, LocalInputPeerPolicy policy, std::function<bool()> admission
 )
-    : LocalWindowDragCore(channel, std::move(policy), Providers{std::move(admission), {}, {}, {}, {}})
+    : LocalWindowDragCore(channel, std::move(policy), Providers{std::move(admission), {}, {}, {}, {}, {}})
 {
 }
 LocalWindowDragCore::LocalWindowDragCore(LocalInputChannel &channel, LocalInputPeerPolicy policy, Providers providers)
@@ -656,6 +732,14 @@ struct LocalWindowDragHost::State
   {
     const auto old = std::exchange(binding, {});
     const auto previous = std::exchange(current, {});
+    if (previous && windowDragDiagnosticsEnabled())
+      windowDragDiagnostic(
+          "drag.host.cancel", "observed", "Host retired the window drag",
+          {{"silent", Clock::now() - lastRead >= hostSilence},
+           {"released", bool(release)},
+           {"committed", committed},
+           {"drop", dropRequested}}
+      );
     connection.reset();
     release.reset();
     committed = dropRequested = false;
@@ -682,6 +766,7 @@ struct LocalWindowDragHost::State
     }
     if (value.kind == LocalWindowDrag::Kind::Begin) {
       cancel();
+      windowDragDiagnostic("drag.prepare", "received", "Host received the edge request");
       if (stopped || !press || !exactPress(*press, value) ||
           policy.windowSharePeer(value.corePin) != std::optional(value.windowSharePin) || !providers.prepare ||
           !providers.cancel ||
@@ -715,6 +800,7 @@ struct LocalWindowDragHost::State
         prepared = prepare(requested, value);
       } catch (...) {
       }
+      windowDragDiagnostic("drag.prepare", prepared ? "started" : "refused", "Native preview preparation");
       if (!prepared || binding != requested || !admitted()) {
         if (binding == requested)
           cancel();
@@ -728,6 +814,21 @@ struct LocalWindowDragHost::State
               channel->close(QStringLiteral("Late window drag cleanup failed"));
           }
         }
+      } else if (value.side == WindowDragEdgeSide::Top && !value.returnOffer && providers.topGrip) {
+        const auto read = providers.topGrip;
+        std::optional<std::int32_t> grip;
+        try {
+          grip = read(requested);
+        } catch (...) {
+        }
+        if (binding != requested)
+          return;
+        const auto inset = std::int64_t(grip.value_or(value.source.y)) - value.source.y;
+        if (!grip || inset < 1 || inset > UINT8_MAX || !admitted() || !channel ||
+            !channel->sendWindowDragStatus(
+                {LocalWindowDragStatus::Kind::TopGrip, value, static_cast<std::uint8_t>(inset)}
+            ))
+          cancel();
       }
       return;
     }

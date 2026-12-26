@@ -3,12 +3,12 @@
 
 # H07: ordinary titlebar dragging in both directions
 
-Status: **NOT_RUN**. On 2026-10-23 the user prioritized Mac-to-Ubuntu transfer
-through the Mac display's top edge and put interactive drag-back last. Verify
-the outbound row and its cancellation/cleanup first; keep Return and repeated
-round trips deferred, not passed. Normal Stop/failure restoration remains
-required. Obtain fresh permission immediately before the attended session;
-builds, fixtures and cleanup alone cannot pass it.
+**Automated outbound transfer and cancellation passed on the actual desktops.**
+Three supervised AppKit drops reached the two Ubuntu monitors. A fourth
+gesture crossed back while held and cancelled before the original release.
+The driver generated the input. See the [evidence and limits](../../TESTING.md)
+for the separate physical result. Obtain fresh permission immediately before
+an attended test. Interactive drag-back and repeated round trips remain open.
 
 ## Freeze and configure
 
@@ -32,7 +32,7 @@ does not pass H07.
 - Mac Core uses `--windowshare-host-config=/absolute/private/host.json` in server
   mode. The v1 Host configuration enables `holdingDisplay:true`, names the
   exact approved WindowShare peer and explicit Core-pin/WindowShare-pin pair.
-  Core starts its sealed companion through the inherited private v10 channel.
+  Core starts its sealed companion through the inherited private v11 channel.
 - Linux Core uses `--windowshare-gnome-config=/absolute/private/gnome.json` in
   client mode. The v1 provider configuration names the actual Viewer executable,
   connection, identity and Mac Host pin. **Omit `exportWindow`**: the ordinary

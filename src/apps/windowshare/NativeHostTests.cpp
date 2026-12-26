@@ -1087,6 +1087,7 @@ int main(int argc, char **argv)
     check(!host.prepareWindowDrag({}), "Incomplete drag cannot start native capture");
     const WindowDragBinding unseen{7, 9, 11, 3, 211, 1000, 10383, 516};
     check(!host.prepareWindowDrag(unseen), "An unobserved titlebar cannot be exported by a field tuple");
+    check(!host.retainTopWindowGrip(unseen), "An unobserved press cannot reposition the cursor");
     check(!host.releaseWindowDrag(unseen, {3, 425, 4000, 10383, 516}), "An unowned release cannot commit capture");
     host.cancelWindowDrag(unseen);
     host.observeWindowPointer({});
@@ -1108,6 +1109,24 @@ int main(int argc, char **argv)
     const deskflow::windowshare::Rect initial{400, 137, 640, 368};
     const deskflow::windowshare::Rect axDuringDrag{400, 138, 640, 368};
     const deskflow::windowshare::Rect cgDuringDrag{402, 143, 640, 368};
+    {
+      const deskflow::windowshare::Rect screen{0, 0, 1440, 900}, source{440, 215, 560, 334}, moved{440, 31, 560, 334};
+      const deskflow::windowshare::Point press{720, 226}, edge{720, 0};
+      const auto grip = native::topTitlebarGrip(source, moved, press, edge, screen);
+      check(grip && grip->x == 720 && grip->y == 42, "AppKit menu-bar clamp preserves the exact grip");
+      const auto secondary =
+          native::topTitlebarGrip(source, {-900, -469, 560, 334}, press, {-620, -500}, {-1280, -500, 1280, 720});
+      check(secondary && secondary->x == -620 && secondary->y == -458, "Negative secondary monitor origin");
+      check(
+          !native::topTitlebarGrip(source, moved, press, {720, 50}, screen) &&
+              !native::topTitlebarGrip(source, moved, press, {20, 0}, screen) &&
+              !native::topTitlebarGrip(source, moved, {1000, 220}, edge, screen) &&
+              !native::topTitlebarGrip(source, moved, press, edge, {0, 0, 1440, 40}) &&
+              !native::topTitlebarGrip(source, {440, 31, 566, 334}, press, edge, screen) &&
+              !native::topTitlebarGrip(source, moved, {malformed.x, 226}, edge, screen),
+          "Leave the cursor alone after exit, invalid hits, changed geometry or an offscreen grip"
+      );
+    }
     check(
         native::sameNativeTitlebarExtent(initial, axDuringDrag, cgDuringDrag),
         "Recorded physical titlebar movement survives independently sampled AX/CG origins"

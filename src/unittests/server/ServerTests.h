@@ -68,6 +68,8 @@ private Q_SLOTS:
   void windowDragEdge_revokesOnReleaseAndTopology();
   void windowDragEdge_honorsDelaysCornersAndOriginalIdentity();
   void windowDragDrop_realReleaseBeforeCursorTransfer();
+  void windowDragDrop_localReleaseWithDispatcher_data();
+  void windowDragDrop_localReleaseWithDispatcher();
 
 private:
   Arch m_arch;

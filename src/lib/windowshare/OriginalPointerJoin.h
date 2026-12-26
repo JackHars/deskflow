@@ -63,6 +63,10 @@ public:
   {
     return m_epoch.live() && m_live->load(std::memory_order_acquire);
   }
+  const char *failureName() const noexcept
+  {
+    return m_failure;
+  }
   void revoke() noexcept
   {
     m_live->store(false, std::memory_order_release);
@@ -77,8 +81,7 @@ public:
       return true;
     if (!input.input.live() || record.epoch != m_epoch.id() || !validOriginalInputRecord(record) || !input.pointer ||
         !input.pointer->matches(record) || record.sequence <= m_lastSequence) {
-      revoke();
-      return false;
+      return fail("invalid-capture");
     }
     m_lastSequence = record.sequence;
     // A late observation cannot revive a retired or expired pair.
@@ -86,8 +89,7 @@ public:
       return true;
     auto *slot = find(record.sourceTimestampNs, input.pointer->eventNumber, button->down, now);
     if (!slot || slot->captured) {
-      revoke();
-      return false;
+      return fail(slot ? "duplicate-capture" : "unavailable-capture-slot");
     }
     slot->captured = input;
     return validate(*slot);
@@ -100,21 +102,18 @@ public:
         (value.button.down && !value.button.clickCount) ||
         value.button.clickCount > std::numeric_limits<std::int32_t>::max() || !std::isfinite(value.x) ||
         !std::isfinite(value.y)) {
-      revoke();
-      return false;
+      return fail("invalid-annotation");
     }
     if (value.sourceTimestampNs <= m_retiredTime) {
       for (const auto &retired : m_retired)
         if (retired.first == value.sourceTimestampNs && retired.second) {
-          revoke();
-          return false;
+          return fail("repeated-annotation");
         }
       return true;
     }
     auto *slot = find(value.sourceTimestampNs, value.eventNumber, value.button.down, now);
     if (!slot || slot->annotation) {
-      revoke();
-      return false;
+      return fail(slot ? "duplicate-annotation" : "unavailable-annotation-slot");
     }
     slot->annotation = value;
     return validate(*slot);
@@ -148,6 +147,13 @@ public:
   }
 
 private:
+  bool fail(const char *cause) noexcept
+  {
+    m_failure = cause;
+    revoke();
+    return false;
+  }
+  const char *m_failure = "revoked";
   struct Slot
   {
     std::uint64_t time = 0;
@@ -187,8 +193,7 @@ private:
     if (record.flags != annotation.flags || button.clickCount != annotation.button.clickCount ||
         pointer.x != annotation.x || pointer.y != annotation.y || pointer.sourceProcess != annotation.sourceProcess ||
         pointer.sourceState != annotation.sourceState || pointer.mouseSubtype != annotation.mouseSubtype) {
-      revoke();
-      return false;
+      return fail("mismatched-event");
     }
     return true;
   }

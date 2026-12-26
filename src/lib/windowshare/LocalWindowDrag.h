@@ -136,15 +136,25 @@ struct LocalWindowDragStatus
     Ready = 1,
     Committed,
     Cancelled,
-    Finished
+    Finished,
+    TopGrip
   };
   Kind kind = Kind::Cancelled;
   LocalWindowDrag command;
+  // Host-observed distance from the top edge to the retained Mac grip.
+  // Never supplied by the network Viewer. Only valid on the initial Begin.
+  std::uint8_t topInset = 0;
 };
 inline bool validLocalWindowDragStatus(const LocalWindowDragStatus &value)
 {
   return validLocalWindowDrag(value.command) && value.kind >= LocalWindowDragStatus::Kind::Ready &&
-         value.kind <= LocalWindowDragStatus::Kind::Finished &&
+         value.kind <= LocalWindowDragStatus::Kind::TopGrip &&
+         (value.kind == LocalWindowDragStatus::Kind::TopGrip
+              ? value.topInset && value.command.kind == LocalWindowDrag::Kind::Begin && !value.command.returnOffer &&
+                    value.command.side == WindowDragEdgeSide::Top && value.command.sourceY == value.command.source.y &&
+                    value.topInset < value.command.source.height &&
+                    std::int64_t(value.command.source.y) + value.topInset <= INT32_MAX
+              : value.topInset == 0) &&
          (value.kind != LocalWindowDragStatus::Kind::Finished || value.command.kind == LocalWindowDrag::Kind::Finish) &&
          (value.kind != LocalWindowDragStatus::Kind::Committed || value.command.kind == LocalWindowDrag::Kind::Drop) &&
          (value.kind != LocalWindowDragStatus::Kind::Ready ||

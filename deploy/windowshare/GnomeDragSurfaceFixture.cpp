@@ -5,6 +5,7 @@
 // Launched only as an owned Wayland client in the disposable GNOME harness.
 // Uses the actual Viewer; no input is posted or routed by this process.
 #include "Viewer.h"
+#include "WindowDragPreviewController.h"
 #include <QApplication>
 #include <QFile>
 #include <QJsonDocument>
@@ -47,13 +48,19 @@ int main(int argc, char **argv)
     app.exit(1);
   };
   QString stage = "prepared", reported;
+  std::uint64_t previousPaint = 0;
   QTimer poll;
   QObject::connect(&poll, &QTimer::timeout, &viewer, [&] {
     QFile commands(commandPath);
     if (commands.open(QIODevice::ReadOnly) && commands.size() <= 64) {
       const auto command = commands.readAll().trimmed();
-      if (command == "commit" && stage == "prepared") {
+      if (command == "bottom" && stage == "prepared") {
+        stage = "bottom";
+        previousPaint = viewer.framePaintSerial();
+        viewer.update();
+      } else if (command == "commit" && stage == "bottom") {
         stage = "committed";
+        previousPaint = viewer.framePaintSerial();
         viewer.committed();
         viewer.update();
       } else if (command == "stop") {
@@ -61,11 +68,30 @@ int main(int argc, char **argv)
         return;
       }
     }
-    if (reported == stage)
+    if (reported == stage || viewer.framePaintSerial() <= previousPaint || !viewer.windowHandle())
       return;
     if (const auto target = viewer.waylandDragTarget()) {
+      const auto paint = WindowDragPreviewController::Paint::fromWindow(
+          *viewer.windowHandle(), target->windowAssociation, target->geometry, viewer.framePaintSerial(),
+          target->surfaceIncarnation
+      );
+      if (paint.workAreas.size() != 1)
+        return;
+      const auto area = paint.workAreas.front();
+      const auto origin = paint.origin(
+          {WindowDragPreviewCommand::Kind::Move, 1, 2, target->geometry, area.center().x(), area.bottom(), 0.5,
+           11.0 / 480}
+      );
+      if (!origin) {
+        report({{"error", "No valid bottom-edge placement"}});
+        app.exit(1);
+        return;
+      }
       report(
           {{"stage", stage},
+           {"bottomX", origin->x()},
+           {"bottomY", origin->y()},
+           {"screenBottom", area.bottom()},
            {"association", target->windowAssociation},
            {"surface", QString::number(target->surfaceIncarnation)},
            {"resource", QString::number(target->nativeSurface)},

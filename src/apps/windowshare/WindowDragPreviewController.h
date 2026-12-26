@@ -6,11 +6,14 @@
 #include "GnomeWindowDragProtocol.h"
 #include "WindowDragPreviewProtocol.h"
 #include <QDeadlineTimer>
+#include <QList>
 #include <QObject>
 #include <QSize>
 #include <QTimer>
 #include <functional>
 #include <optional>
+
+class QWindow;
 
 namespace deskflow::windowshare {
 // Native placement, followed by a fresh actual Qt paint, followed by a native
@@ -23,10 +26,16 @@ public:
     QString association;
     std::uint64_t geometry = 0, serial = 0, surface = 0;
     QSize client;
+    QSize outer;
+    QList<QRect> workAreas;
+    static Paint fromWindow(
+        const QWindow &, QString association, std::uint64_t geometry, std::uint64_t serial, std::uint64_t surface
+    );
+    std::optional<QPoint> origin(const WindowDragPreviewCommand &) const;
     bool sameSurface(const Paint &other) const
     {
       return association == other.association && geometry == other.geometry && surface == other.surface &&
-             client == other.client;
+             client == other.client && outer == other.outer && workAreas == other.workAreas;
     }
   };
   struct Providers

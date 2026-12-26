@@ -37,6 +37,7 @@
 #if defined(BUILD_WINDOWSHARE) && BUILD_WINDOWSHARE
 #include "platform/OriginalInputCaptureSource_mac.h"
 #include "windowshare/PlatformMarkers.h"
+#include "windowshare/WindowDragDiagnostics.h"
 #endif
 
 #include <AppKit/NSEvent.h>
@@ -1098,6 +1099,20 @@ bool OSXComputer::onMouseMove(CGEventRef event)
     CFRelease(posEvent);
     CGFloat mx = pos.x;
     CGFloat my = pos.y;
+#if defined(BUILD_WINDOWSHARE) && BUILD_WINDOWSHARE
+    if (m_originalInputCapture && CGEventGetType(event) == kCGEventLeftMouseDragged) {
+      const auto dy = CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
+      if (const auto grip = m_originalInputCapture->topGrip(my, dy)) {
+        // Preserve the configured edge for Deskflow and horizontal movement
+        // for AppKit. Only adjust this native drag's vertical position, after
+        // capturing the original event. Buttons never pass through this path.
+        auto point = CGEventGetLocation(event);
+        point.y = grip->grip;
+        CGEventSetLocation(event, point);
+        my = grip->edge;
+      }
+    }
+#endif
 
     LOG_VERBOSE("mouse move %+f,%+f", mx, my);
 
@@ -1445,6 +1460,8 @@ bool OSXComputer::updateComputerShape()
   // would move Deskflow's edge away from the actual monitor and trap the cursor.
   totalBounds = CGRectNull;
   CGDirectDisplayID firstCursorDisplay = kCGNullDirectDisplay;
+  decltype(m_cursorOutputs) outputs;
+  bool complete = true;
 #endif
   for (CGDisplayCount i = 0; i < displayCount; ++i) {
 #if defined(BUILD_WINDOWSHARE) && BUILD_WINDOWSHARE
@@ -1456,6 +1473,21 @@ bool OSXComputer::updateComputerShape()
     }
 #endif
     CGRect bounds = CGDisplayBounds(displays[i]);
+#if defined(BUILD_WINDOWSHARE) && BUILD_WINDOWSHARE
+    const auto id = displays[i];
+    if (auto mode = CGDisplayCopyDisplayMode(id)) {
+      outputs.emplace(
+          id,
+          CursorOutput{
+              bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height, CGDisplayRotation(id),
+              CGDisplayModeGetIODisplayModeID(mode), CGDisplayMirrorsDisplay(id), id == main
+          }
+      );
+      CGDisplayModeRelease(mode);
+    } else {
+      complete = false;
+    }
+#endif
     totalBounds = CGRectUnion(totalBounds, bounds);
     ++cursorDisplayCount;
   }
@@ -1471,6 +1503,21 @@ bool OSXComputer::updateComputerShape()
     main = firstCursorDisplay;
   }
   m_displayID = main;
+  // WindowServer reports begin, add and geometry notifications when the
+  // Host creates its private display during a drop. A spurious shape event
+  // would revoke the exact release just before the journaled relocation.
+  // Incomplete observations still invalidate the old layout.
+  const bool unchanged = complete && m_cursorOutputs == outputs;
+  m_cursorOutputs = complete ? std::move(outputs) : decltype(outputs){};
+  if (m_originalInputCapture) {
+    deskflow::windowshare::windowDragDiagnostic(
+        "drag.layout", unchanged ? "unchanged" : "changed", "Compared the physical cursor displays"
+    );
+    if (unchanged) {
+      delete[] displays;
+      return true;
+    }
+  }
 #endif
 
   // get shape of default computer

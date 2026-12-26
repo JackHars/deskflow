@@ -81,6 +81,15 @@ public:
   {
     return m_dragMotion;
   }
+  // Coordinator thread only. Synchronize the physical cursor once when
+  // the native Host accepts the top-edge press, then renew the constraint.
+  bool prepareTopGrip(OriginalInputStamp press, std::int32_t edge, std::uint8_t inset) noexcept;
+  std::optional<WindowDragMotionGate::TopGrip> topGrip(double y, std::int64_t dy) noexcept
+  {
+    if (!m_openStamp || !m_stream.epoch().live())
+      return {};
+    return m_dragMotion.topGrip(y, dy);
+  }
   std::shared_ptr<const std::atomic<std::uint64_t>> capturePosition() const noexcept
   {
     return m_capturePosition;
@@ -129,6 +138,7 @@ private:
   OriginalInputStream m_stream;
   std::shared_ptr<std::atomic<std::uint64_t>> m_capturePosition = std::make_shared<std::atomic<std::uint64_t>>(0);
   WindowDragMotionGate m_dragMotion{m_stream.epoch().id()};
+  std::uint64_t m_preparedTopPress = 0; // Coordinator only.
   bool m_suppressMotion = false;
   std::atomic<State> m_state{State::Ready};
   // Empty -> Writing -> Published. Multiple failure sites may race; only the

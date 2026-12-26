@@ -30,6 +30,9 @@ void NativeHost::setHoldingDisplayEnabled(bool)
 void NativeHost::setWindowFamiliesEnabled(bool)
 {
 }
+void NativeHost::prepareWindowDragDisplay()
+{
+}
 bool NativeHost::setCaptureFrameRate(unsigned)
 {
   return false;
@@ -50,6 +53,14 @@ void NativeHost::observeWindowPointer(const LocalWindowPointer &)
 std::optional<Owner> NativeHost::prepareWindowDrag(const WindowDragBinding &)
 {
   return std::nullopt;
+}
+std::optional<std::int32_t> NativeHost::topWindowGripY(const WindowDragBinding &) const
+{
+  return {};
+}
+bool NativeHost::retainTopWindowGrip(const WindowDragBinding &)
+{
+  return false;
 }
 bool NativeHost::releaseWindowDrag(const WindowDragBinding &, const WindowDragRelease &)
 {

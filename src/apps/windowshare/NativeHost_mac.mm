@@ -20,9 +20,11 @@
 #include "NativeSharingActivity_mac.h"
 #include "NativeSourceTransaction.h"
 #include "NativeSurfaceInventory.h"
+#include "NativeTitlebarGeometry.h"
 #include "NativeTitlebarObservation.h"
 #include "NativeWindowIdentity_mac.h"
 #include "NativeWindowState_mac.h"
+#include "WindowDragDiagnostics.h"
 #include "WindowFamily.h"
 #include "platform/OriginalInput_mac.h"
 
@@ -1778,6 +1780,8 @@ struct NativeHost::Impl
   std::optional<std::vector<PhysicalOutputSignature>> titlebarOutputs;
   std::shared_ptr<NativeTitlebarObservation> titlebar;
   std::optional<LocalWindowPointer> titlebarPress;
+  SCWindow *titlebarShareable = nil;
+  bool resolvingTitlebar = false;
   std::uint64_t titlebarObservationRevision = 0;
   WindowDragTransaction::Clock::time_point titlebarDeadline;
   QJsonArray recovery;
@@ -1808,6 +1812,7 @@ struct NativeHost::Impl
   id sleepObserver = nil, wakeObserver = nil, sessionObserver = nil, activeObserver = nil;
   bool refreshing = false, destroying = false, recovered = false;
   bool holdingEnabled = false;
+  bool keepDragDisplay = false;
   unsigned selectedCaptureRate = defaultCaptureRate;
   HoldingDisplay holding;
   unsigned callbackDepth = 0;
@@ -3281,6 +3286,15 @@ struct NativeHost::Impl
     return e && e->session.phase == Phase::Preparing && !e->family &&
            (e->holdingPending || (e->relocating && (e->placement || e->windowObservation)));
   }
+  static bool awaitingDragReleaseFrame(const Entry &e)
+  {
+    // A provisional drag owns only a single-window stream. It cannot admit
+    // input, adopt a child or move the source until the real up and the
+    // subsequent native frame observation. ready() checks the full inventory
+    // then, before reserving a commit.
+    return e.windowDrag && e.session.phase == Phase::Preparing && !e.dragReleaseFrameObserved && !e.family &&
+           !e.pendingChild && !e.moved && !e.relocating && !e.holdingPending;
+  }
   void invalidateKeyboard(KeyboardRouteReason reason, std::optional<Owner> owner = std::nullopt)
   {
     if (const auto binding = originalInput.binding(); binding && (!owner || binding->owner == *owner))
@@ -3529,6 +3543,58 @@ struct NativeHost::Impl
     }
     return event;
   }
+  static bool capturable(SCWindow *window)
+  {
+    return window.windowLayer == 0 && window.owningApplication && window.owningApplication.processID != getpid() &&
+           window.frame.size.width >= 32 && window.frame.size.height >= 32;
+  }
+  // The picker snapshot predates windows opened after the peer connected.
+  // Look up just the verified titlebar's capture handle while the native drag
+  // is still local. Never publish a new picker catalog or start capture here.
+  void resolveTitlebar()
+  {
+    if (resolvingTitlebar || !titlebarPress || !titlebar || destroying || !lifecycle->admission() ||
+        WindowDragTransaction::Clock::now() >= titlebarDeadline || catalog.contains(titlebarPress->window) ||
+        !CGPreflightScreenCaptureAccess())
+      return;
+    resolvingTitlebar = true;
+    const auto revision = titlebarObservationRevision;
+    const auto id = titlebarPress->window;
+    auto life = lifetime;
+    [SCShareableContent
+        getShareableContentExcludingDesktopWindows:YES
+                               onScreenWindowsOnly:NO
+                                 completionHandler:^(SCShareableContent *content, NSError *failure) {
+                                   SCWindow *match = nil;
+                                   if (!failure)
+                                     for (SCWindow *window in content.windows)
+                                       if (window.windowID == id && capturable(window)) {
+                                         match = window;
+                                         break;
+                                       }
+                                   std::lock_guard lock(life->mutex);
+                                   if (!life->receiver)
+                                     return;
+                                   QMetaObject::invokeMethod(
+                                       life->receiver,
+                                       [this, revision, id, match] {
+                                         resolvingTitlebar = false;
+                                         if (revision != titlebarObservationRevision)
+                                           return resolveTitlebar(); // Coalesce onto the latest press only.
+                                         if (destroying || !lifecycle->admission() || !titlebar || !titlebarPress ||
+                                             titlebarPress->window != id ||
+                                             WindowDragTransaction::Clock::now() >= titlebarDeadline)
+                                           return;
+                                         titlebarShareable = match;
+                                         windowDragDiagnostic(
+                                             "drag.lookup", match ? "observed" : "refused",
+                                             "Resolved the pressed window outside the picker"
+                                         );
+                                       },
+                                       Qt::QueuedConnection
+                                   );
+                                 }];
+  }
   void refresh()
   {
     if (refreshing)
@@ -3563,9 +3629,7 @@ struct NativeHost::Impl
                                          catalog.clear();
                                          QVector<Candidate> candidates;
                                          for (SCWindow *window in content.windows) {
-                                           if (window.windowLayer != 0 || !window.owningApplication ||
-                                               window.owningApplication.processID == getpid() ||
-                                               window.frame.size.width < 32 || window.frame.size.height < 32)
+                                           if (!capturable(window))
                                              continue;
                                            catalog[window.windowID] = window;
                                            const auto application = string(window.owningApplication.applicationName);
@@ -3702,12 +3766,15 @@ struct NativeHost::Impl
         return;
       }
     const auto found = catalog.find(id);
-    if (found == catalog.end()) {
+    SCWindow *shareable = found == catalog.end() ? nil : found->second;
+    if (drag && titlebarPress && titlebarPress->window == id && titlebarShareable.windowID == id)
+      shareable = titlebarShareable;
+    if (!shareable) {
       error("Window is no longer in the capture catalog; refresh and retry");
       return;
     }
     auto current = identity(id, nullptr, IdentityDetail::Full);
-    if (!current || current->pid != found->second.owningApplication.processID) {
+    if (!current || current->pid != shareable.owningApplication.processID) {
       error("Window identity changed; refresh and retry");
       return;
     }
@@ -3759,7 +3826,7 @@ struct NativeHost::Impl
       return;
     }
     e->identity = *current;
-    e->shareable = found->second;
+    e->shareable = shareable;
     auto axFrame = bounds(e->window);
     if (!lifecycle->current(admitted))
       return;
@@ -3842,15 +3909,26 @@ struct NativeHost::Impl
     e->capture->expectedWidth = e->pixelWidth;
     e->capture->expectedHeight = e->pixelHeight;
     e->capture->frameRate = selectedCaptureRate;
-    auto filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:e->shareable];
-    e->stream = [[SCStream alloc] initWithFilter:filter configuration:e->configuration delegate:e->delegate];
-    NSError *failure = nil;
-    if (![e->stream addStreamOutput:e->delegate
-                               type:SCStreamOutputTypeScreen
-                 sampleHandlerQueue:e->capture->queue
-                              error:&failure]) {
-      error("Cannot attach window capture output: " + string(failure.localizedDescription));
-      return;
+    const auto capture = e->capture;
+    const auto makeStream = [capture, shareable = e->shareable, config = e->configuration,
+                             delegate = e->delegate](QString &reason) -> SCStream * {
+      auto filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:shareable];
+      auto stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:delegate];
+      NSError *failure = nil;
+      if (![stream addStreamOutput:delegate
+                              type:SCStreamOutputTypeScreen
+                sampleHandlerQueue:capture->queue
+                             error:&failure]) {
+        reason = "Cannot attach window capture output: " + string(failure.localizedDescription);
+        return nil;
+      }
+      return stream;
+    };
+    if (!e->windowDrag) {
+      QString reason;
+      e->stream = makeStream(reason);
+      if (!e->stream)
+        return error(reason);
     }
     if (!lifecycle->current(admitted)) {
       e->capture->shutdown();
@@ -3871,14 +3949,52 @@ struct NativeHost::Impl
     if (!lifecycle->current(admitted))
       return;
     auto &stored = *entries.at(session);
-    auto capture = stored.capture;
     opened(stored);
     if (!alive || !lifecycle->current(admitted))
       return;
     auto *stillOpen = entry(session, epoch);
     if (!stillOpen)
       return;
-    [stillOpen->stream startCaptureWithCompletionHandler:^(NSError *failure) {
+    if (!stillOpen->windowDrag)
+      return startStream(stillOpen->stream, capture);
+    // SCStream construction can block longer than the drag heartbeat. Keep
+    // draining real ups, holds and cancellations on the Host while a dormant
+    // stream is configured. Only the owning Qt thread may start capture.
+    const auto binding = stillOpen->windowDrag->binding();
+    dispatch_async(capture->queue, ^{
+      @autoreleasepool {
+        if (capture->stopped)
+          return;
+        QString reason;
+        auto stream = makeStream(reason);
+        if (!stream)
+          return capture->fail(reason);
+        std::lock_guard lock(capture->mutex);
+        if (!capture->receiver || capture->stopped)
+          return;
+        QMetaObject::invokeMethod(
+            capture->receiver,
+            [this, stream, capture, session, epoch, admitted, binding] {
+              auto *item = entry(session, epoch);
+              if (!item || item->capture != capture || capture->stopped || !lifecycle->current(admitted))
+                return;
+              if (item->session.phase != Phase::Preparing || !item->windowDrag ||
+                  item->windowDrag->binding() != binding || !item->windowDrag->current(binding) ||
+                  !item->windowDrag->held() || item->dragRealRelease || !titlebar ||
+                  !titlebar->matchesNativeWindow(item->window) ||
+                  !CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft))
+                return (void)restore(session);
+              item->stream = stream;
+              startStream(stream, capture);
+            },
+            Qt::QueuedConnection
+        );
+      }
+    });
+  }
+  static void startStream(SCStream *stream, std::shared_ptr<Capture> capture)
+  {
+    [stream startCaptureWithCompletionHandler:^(NSError *failure) {
       if (failure)
         capture->fail("Cannot start window capture: " + string(failure.localizedDescription));
       lifecycleDiagnostic(
@@ -3890,6 +4006,17 @@ struct NativeHost::Impl
   void
   ready(std::uint64_t session, std::uint64_t epoch, std::uint64_t paintedGeometry, bool holdingContinuation = false)
   {
+    if (QThread::currentThread() != q->thread() || destroying || !lifecycle->admission())
+      return;
+    if (auto *preview = entry(session, epoch); preview && !holdingContinuation && awaitingDragReleaseFrame(*preview)) {
+      // Remember the actual paint only. releaseWindowDrag() re-enters ready()
+      // with this exact geometry after verifying the released source. Avoid
+      // blocking the drag heartbeat with a duplicate full AX window walk.
+      if (preview->session.firstFrame && paintedGeometry && paintedGeometry == preview->session.geometry &&
+          preview->producedGeometry == paintedGeometry)
+        preview->windowDrag->painted(paintedGeometry);
+      return;
+    }
     const QPointer<NativeHost> childGuard(q);
     if (handleAssociatedChild({session, epoch}) || !childGuard)
       return;
@@ -5084,7 +5211,7 @@ struct NativeHost::Impl
       writeJournal();
       if (!alive)
         return;
-      if (entries.empty() && recovery.isEmpty())
+      if (!keepDragDisplay && entries.empty() && recovery.isEmpty())
         holding.shutdown();
       if (!destroying && q->onClosed) {
         CallbackScope scope(*this);
@@ -5102,11 +5229,13 @@ struct NativeHost::Impl
   void restoreAll(KeyboardRouteReason reason = KeyboardRouteReason::Returned)
   {
     const QPointer<NativeHost> alive(q);
+    keepDragDisplay = false;
     ++exportGeneration; // cancel pending AX-startup retries on disconnect/restore
     if (titlebarObservationRevision != std::numeric_limits<std::uint64_t>::max())
       ++titlebarObservationRevision;
     titlebar.reset();
     titlebarPress.reset();
+    titlebarShareable = nil;
     titlebarOutputs.reset();
     releases(std::nullopt, reason);
     if (!alive)
@@ -5119,6 +5248,8 @@ struct NativeHost::Impl
       if (!alive)
         return;
     }
+    if (entries.empty() && recovery.isEmpty())
+      holding.shutdown();
   }
   void poll()
   {
@@ -5195,6 +5326,7 @@ struct NativeHost::Impl
     if (titlebar && WindowDragTransaction::Clock::now() >= titlebarDeadline) {
       titlebar.reset();
       titlebarPress.reset();
+      titlebarShareable = nil;
       titlebarOutputs.reset();
     }
     if (entries.empty())
@@ -5217,6 +5349,11 @@ struct NativeHost::Impl
     for (const auto &[id, e] : entries)
       parents.push_back({id, e->session.epoch});
     for (const auto owner : parents) {
+      // Inventorying all of the app's other windows can block longer than
+      // the held-motion heartbeat. Keep the per-source identity, geometry,
+      // capture, permission and display watchdogs below active throughout.
+      if (const auto *e = entry(owner.session, owner.epoch); e && awaitingDragReleaseFrame(*e))
+        continue;
       if (!inputCoversNativeWatchdog(owner) && !preparationOwnsNativeObservation(owner))
         handleAssociatedChild(owner);
       if (!childGuard)
@@ -5414,6 +5551,31 @@ void NativeHost::setHoldingDisplayEnabled(bool enabled)
 {
   m_impl->holdingEnabled = enabled;
 }
+void NativeHost::prepareWindowDragDisplay()
+{
+  if (QThread::currentThread() != thread() || !m_impl->holdingEnabled || m_impl->keepDragDisplay ||
+      !m_impl->lifecycle->admission() || !m_impl->recovered || m_impl->destroying || !m_impl->entries.empty() ||
+      !m_impl->recovery.isEmpty() || m_impl->titlebarPress ||
+      CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft))
+    return;
+  // A cold helper launch and two WindowServer layout changes can outlast the
+  // entire release budget. Prepare only an empty display, never a window.
+  // A later drop must still verify fresh display geometry and durable intent.
+  m_impl->keepDragDisplay = true;
+  m_impl->holding.createAsync(
+      [alive = QPointer<NativeHost>(this)](bool ready, QString reason) {
+        if (!alive)
+          return;
+        if (!ready)
+          alive->m_impl->keepDragDisplay = false;
+        windowDragDiagnostic(
+            "drag.display", ready ? "ready" : "failed",
+            ready ? QStringLiteral("Verified the empty holding display") : reason
+        );
+      },
+      4096, 4096
+  );
+}
 bool NativeHost::setCaptureFrameRate(unsigned framesPerSecond)
 {
   if (QThread::currentThread() != thread() || !validCaptureRate(framesPerSecond) || !m_impl->entries.empty())
@@ -5440,6 +5602,7 @@ void NativeHost::observeWindowPointer(const LocalWindowPointer &pointer)
   const QPointer<NativeHost> alive(this);
   m_impl->titlebar.reset();
   m_impl->titlebarPress.reset();
+  m_impl->titlebarShareable = nil;
   m_impl->titlebarOutputs.reset();
   const bool canObserve = m_impl->titlebarObservationRevision != std::numeric_limits<std::uint64_t>::max();
   const auto revision = canObserve ? ++m_impl->titlebarObservationRevision : m_impl->titlebarObservationRevision;
@@ -5469,7 +5632,12 @@ void NativeHost::observeWindowPointer(const LocalWindowPointer &pointer)
                         originalKey::commandFlag | originalKey::functionFlag)) ||
       !m_impl->lifecycle->admission() || m_impl->destroying)
     return;
-  auto observation = NativeTitlebarObservation::begin(pointer.window, {pointer.x, pointer.y});
+  QString reason;
+  auto observation = NativeTitlebarObservation::begin(pointer.window, {pointer.x, pointer.y}, &reason);
+  windowDragDiagnostic(
+      "drag.titlebar", observation ? "observed" : "refused",
+      observation ? QStringLiteral("Retained the exact native title bar") : reason
+  );
   const auto outputs = physicalOutputSnapshot();
   if (!alive || !observation || !outputs || m_impl->titlebarObservationRevision != revision ||
       !m_impl->lifecycle->admission() ||
@@ -5479,6 +5647,7 @@ void NativeHost::observeWindowPointer(const LocalWindowPointer &pointer)
   m_impl->titlebarPress = pointer;
   m_impl->titlebarOutputs = outputs;
   m_impl->titlebarDeadline = WindowDragTransaction::Clock::now() + WindowDragTransaction::dragBudget;
+  m_impl->resolveTitlebar();
 }
 std::optional<Owner> NativeHost::prepareWindowDrag(const WindowDragBinding &binding)
 {
@@ -5498,7 +5667,12 @@ std::optional<Owner> NativeHost::prepareWindowDrag(const WindowDragBinding &bind
       press->window != binding.window || press->eventNumber != binding.eventNumber)
     return std::nullopt;
   const auto retainedTitlebar = m_impl->titlebar;
-  const auto observed = retainedTitlebar->read();
+  QString reason;
+  const auto observed = retainedTitlebar->read(&reason);
+  windowDragDiagnostic(
+      "drag.movement", observed && observed->moved ? "observed" : "refused",
+      observed ? QStringLiteral("Checked native window displacement") : reason
+  );
   const auto outputs = physicalOutputSnapshot();
   if (!alive || !observed || !observed->moved || m_impl->titlebar != retainedTitlebar || !outputs ||
       !m_impl->titlebarOutputs || !samePhysicalOutputLayout(*m_impl->titlebarOutputs, *outputs) ||
@@ -5513,6 +5687,68 @@ std::optional<Owner> NativeHost::prepareWindowDrag(const WindowDragBinding &bind
         entry->session.phase == Phase::Preparing)
       return Owner{id, entry->session.epoch};
   return std::nullopt;
+}
+std::optional<std::int32_t> NativeHost::topWindowGripY(const WindowDragBinding &binding) const
+{
+  if (QThread::currentThread() != thread() || !m_impl->lifecycle->admission() || !m_impl->titlebar ||
+      !CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft))
+    return {};
+  for (const auto &[id, entry] : m_impl->entries) {
+    if (entry->windowDrag && entry->windowDrag->binding() == binding && entry->windowDrag->held() &&
+        entry->session.phase == Phase::Preparing && !entry->dragRealRelease &&
+        m_impl->titlebar->matchesNativeWindow(entry->window)) {
+      const auto &frame = entry->identity.frame;
+      if (frame.valid())
+        return qRound(frame.y + entry->dragAnchor.y() * frame.height);
+    }
+  }
+  return {};
+}
+bool NativeHost::retainTopWindowGrip(const WindowDragBinding &binding)
+{
+  if (QThread::currentThread() != thread() || !m_impl->lifecycle->admission() || m_impl->destroying ||
+      binding.direction != WindowDragDirection::Export)
+    return false;
+  const QPointer<NativeHost> alive(this);
+  const auto press = m_impl->titlebarPress;
+  const auto titlebar = m_impl->titlebar;
+  if (!press || !titlebar || press->window != binding.window || press->captureEpoch != binding.captureEpoch ||
+      press->sequence != binding.pressSequence || press->sourceTime != binding.pressTime ||
+      press->eventNumber != binding.eventNumber)
+    return false;
+  const auto snapshot = titlebar->read();
+  const auto outputs = physicalOutputSnapshot();
+  if (!alive || !snapshot || !snapshot->moved || !outputs || !m_impl->titlebarOutputs ||
+      !samePhysicalOutputLayout(*m_impl->titlebarOutputs, *outputs))
+    return false;
+  // AppKit clamps a dragged title bar below the menu bar, leaving the cursor
+  // above the window. A real release there names the menu bar. Keep the exact
+  // native grip under the pointer without changing any event or button state.
+  CF<CGEventRef> event(CGEventCreate(nullptr));
+  if (!event)
+    return false;
+  const auto cursor = CGEventGetLocation(event.get());
+  std::optional<Point> grip;
+  for (const auto &output : *outputs) {
+    grip = topTitlebarGrip(
+        snapshot->initial, snapshot->current, {press->x, press->y}, {cursor.x, cursor.y}, output.bounds
+    );
+    if (grip)
+      break;
+  }
+  if (!grip || m_impl->titlebar != titlebar || m_impl->titlebarPress != press || !m_impl->lifecycle->admission() ||
+      !CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft))
+    return false;
+  for (const auto &[id, entry] : m_impl->entries) {
+    if (!entry->windowDrag || entry->windowDrag->binding() != binding || !entry->windowDrag->current(binding) ||
+        !entry->windowDrag->held() || entry->session.phase != Phase::Preparing ||
+        !titlebar->matchesNativeWindow(entry->window))
+      continue;
+    const bool ok = CGWarpMouseCursorPosition({grip->x, grip->y}) == kCGErrorSuccess;
+    windowDragDiagnostic("drag.grip", ok ? "retained" : "failed", "Kept the native title bar under the local cursor");
+    return ok;
+  }
+  return false;
 }
 bool NativeHost::releaseWindowDrag(const WindowDragBinding &binding, const WindowDragRelease &release)
 {

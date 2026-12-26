@@ -23,4 +23,17 @@ inline bool sameNativeTitlebarExtent(Rect initial, Rect accessibility, Rect wind
          same(initial, windowServer) && same(accessibility, windowServer);
 }
 
+// The menu bar can be under a pointer at the top edge while AppKit clamps
+// the title bar below it. Use only the retained press offset and the current
+// frame on this same physical display. Never chase a window to another output.
+inline std::optional<Point> topTitlebarGrip(Rect initial, Rect current, Point press, Point cursor, Rect output)
+{
+  const Point grip{current.x + (press.x - initial.x), current.y + (press.y - initial.y)};
+  if (!sameNativeTitlebarExtent(initial, current, current) || !initial.contains(press) || !output.contains(cursor) ||
+      (cursor.y >= output.y + 2 && std::abs(cursor.y - grip.y) > 1) || cursor.x < current.x ||
+      cursor.x >= current.x + current.width)
+    return {};
+  return current.contains(grip) && output.contains(grip) ? std::optional(grip) : std::nullopt;
+}
+
 } // namespace deskflow::windowshare::native

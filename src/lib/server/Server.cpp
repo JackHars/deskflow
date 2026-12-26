@@ -40,6 +40,7 @@ using namespace deskflow::server;
 #if defined(BUILD_WINDOWSHARE) && BUILD_WINDOWSHARE
 #include "windowshare/InputEvidence.h"
 #include "windowshare/LifecycleDiagnostics.h"
+#include "windowshare/WindowDragDiagnostics.h"
 using deskflow::windowshare::inputEvidenceApply;
 using deskflow::windowshare::InputEvidenceMutation;
 using deskflow::windowshare::InputEvidenceQueue;
@@ -2927,6 +2928,18 @@ bool Server::executeOriginalInput(
     }
     if (existingOwner)
       revokeOriginalOwner(existingOwner);
+    // A local button stays with the primary OS. No proxy will call
+    // observeOriginalSend() to replace the provisional NoSend outcome.
+    // Preserve its frozen route before onMouseUp checks the drag release,
+    // only if this is still the same local press and a single exact event.
+    if (button && button->id == 1 && pending.route.outcome == OriginalInputRouteOutcome::Local &&
+        m_active == m_primaryClient && pending.recipients.empty() && captured && captured->input.live() &&
+        captured->translation.parts == 1 && !captured->translation.uncertain && pending.route.stamp.part == 1 &&
+        (down ? !held : held && !held->originalOwner && held->recipients.empty())) {
+      const auto *raw = std::get_if<OriginalInputButton>(&captured->input.record.payload);
+      if (raw && raw->button == 0 && raw->down == down)
+        observation.decision.outcome = OriginalInputRouteOutcome::Local;
+    }
     executeLegacyInput(pending);
     if (*lifetime && up && captured)
       retireOriginalCapture(*captured);
@@ -3241,6 +3254,7 @@ bool Server::observeWindowDragEdge(
     m_windowDragEdgeMailbox->clear();
     m_windowDragEdgePending = edge;
     m_windowDragEdgeEntered = now;
+    windowDragDiagnostic("drag.edge", "observed", "Held press reached a configured edge");
   }
   // Only an actual later stamped motion can finish this dwell. The ordinary
   // switch timer cannot manufacture drag motion or bypass the button owner.
@@ -3577,6 +3591,7 @@ void Server::onMouseDown(ButtonID id)
     if (stamp && stamp.part == 1) {
       m_windowDragPress = stamp;
       m_windowDragPressIncarnation = route->incarnation;
+      deskflow::windowshare::windowDragDiagnostic("drag.press", "observed", "Reserved a single button press");
     }
   }
   if (route)
@@ -3627,6 +3642,7 @@ void Server::onMouseUp(ButtonID id)
         !m_windowDragEdgeMailbox->release(m_windowDragPress, m_originalRouteObservation->decision.stamp))
       invalidateWindowDragEdge(true);
     else {
+      deskflow::windowshare::windowDragDiagnostic("drag.release", "observed", "Accepted the matching edge release");
       m_windowDragEdgePending.reset();
       m_windowDragPress = {};
       m_windowDragPressIncarnation = 0;

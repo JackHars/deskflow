@@ -233,14 +233,17 @@ int dropChild(QCoreApplication &app, int descriptor, const QString &mode)
   std::unique_ptr<LocalWindowDragHost> coordinator;
   const bool returning = mode.startsWith("drop-return");
   const bool preparing = mode.startsWith("drop-preparing");
-  const bool top = mode.endsWith("-top");
+  const bool top = mode.contains("-top");
+  const bool clamped = mode == "drop-preparing-clamped-top";
   const bool queued = mode.contains("-queued");
   const std::uint64_t moveSequence = queued ? 14 : preparing ? 13 : 3;
-  const auto targetX = (top ? 940 : 130) + (queued ? 5 : 0);
-  const auto targetY = top ? -66 : preparing ? 312 : 302;
+  const auto targetX = (clamped ? 930 : top ? 940 : 130) + (queued ? 5 : 0);
+  const auto targetY = top ? -96 : preparing ? 312 : 302;
   bool initialReady = false, preparationSuperseded = false;
   int prepared = 0, dropped = 0, finished = 0, cancelled = 0;
   LocalWindowDragHost::Providers providers;
+  if (top)
+    providers.topGrip = [](const WindowDragBinding &) { return 42; };
   providers.admission = [] { return true; };
   providers.connection = [&] { return AuthenticatedPeerObservationTestAccess::create(ticket); };
   providers.prepare = [&](const WindowDragBinding &binding, const LocalWindowDrag &command) {
@@ -266,15 +269,18 @@ int dropChild(QCoreApplication &app, int descriptor, const QString &mode)
     }
     if (preparing && command.sequence == 12) {
       check(
-          command.destinationX == (top ? 910 : 100) && command.destinationY == (top ? -51 : 297),
-          "Readiness forwards the latest retained boundary position"
+          command.destinationX == (clamped ? 900
+                                   : top   ? 910
+                                           : 100) &&
+              command.destinationY == (top ? -81 : 297),
+          "Readiness forwards the latest mapped position and preserves pressure at a clamped top edge"
       );
       coordinator->ready(binding, command.sequence);
       return;
     }
     if (queued && command.sequence == 13) {
       check(
-          command.destinationX == (top ? 915 : 105) && command.destinationY == (top ? -51 : 297),
+          command.destinationX == (top ? 915 : 105) && command.destinationY == (top ? -81 : 297),
           "Queued native motion contributes its original delta exactly once"
       );
       coordinator->ready(binding, command.sequence);
@@ -329,7 +335,7 @@ int dropChild(QCoreApplication &app, int descriptor, const QString &mode)
   coordinator->stop();
   check(!preparationSuperseded, "Continuous movement superseded the pending initial preview");
   const bool success = mode == "drop-normal" || mode == "drop-server-first" || mode == "drop-return" ||
-                       mode == "drop-return-native-first" || mode == "drop-preparing" || top ||
+                       mode == "drop-return-native-first" || mode == "drop-preparing" || mode.endsWith("-top") ||
                        mode == "drop-preparing-queued" || mode == "drop-preparing-queued-untranslated";
   check(
       prepared == 1 && (success ? finished == 1 && dropped == 1 && cancelled == 0 : finished == 0 && cancelled == 1),
@@ -360,13 +366,15 @@ void dropScenario(const QString &mode)
   Source source;
   const bool returning = mode.startsWith("drop-return");
   const bool preparing = mode.startsWith("drop-preparing");
-  const bool top = mode.endsWith("-top");
+  const bool top = mode.contains("-top");
+  const bool clamped = mode == "drop-preparing-clamped-top";
   const bool queued = mode.contains("-queued");
   const bool postArmLocal = mode == "drop-preparing-post-arm-local";
-  const bool abortPreparation = preparing && mode != "drop-preparing" && !top && !queued && !postArmLocal;
+  const bool abortPreparation =
+      preparing && mode != "drop-preparing" && !mode.endsWith("-top") && !queued && !postArmLocal;
   const std::uint64_t moveSequence = queued ? 14 : preparing ? 13 : 3;
-  const auto targetX = (top ? 940 : 130) + (queued ? 5 : 0);
-  const auto targetY = top ? -66 : preparing ? 312 : 302;
+  const auto targetX = (clamped ? 930 : top ? 940 : 130) + (queued ? 5 : 0);
+  const auto targetY = top ? -96 : preparing ? 312 : 302;
   source.edge.returning = returning;
   if (top) {
     source.edge.side = WindowDragEdgeSide::Top;
@@ -385,7 +393,7 @@ void dropScenario(const QString &mode)
       source.stream.push({source.stream.epoch().id(), 2, 200, 0, OriginalInputMotion{1, 0, 0}}), "Boundary raw motion"
   );
   gate.observe(source.stream.pop()->record);
-  bool armed = false, admitted = true;
+  bool armed = false, admitted = true, topPrepared = false;
   int armAttempts = 0;
   std::optional<OriginalInputCaptured> queuedNative;
   LocalWindowDragCore *owner = nullptr;
@@ -395,6 +403,7 @@ void dropScenario(const QString &mode)
           [&] { return admitted; },
           [&](OriginalInputStamp press) -> std::optional<OriginalInputStamp> {
             ++armAttempts;
+            check(topPrepared == top, "Only an outbound top drag prepares a native grip before readiness");
             if (mode == "drop-preparing-arm-denied")
               return {};
             if (queued) {
@@ -420,7 +429,11 @@ void dropScenario(const QString &mode)
               prefix->sequence = press.sequence;
             return prefix;
           },
-          [&](OriginalInputStamp press) { return gate.refresh(press); }, [&] { gate.cancel(); }, box
+          [&](OriginalInputStamp press) { return gate.refresh(press); }, [&] { gate.cancel(); }, box,
+          [&](OriginalInputStamp press, std::int32_t edge, std::uint8_t inset) {
+            topPrepared = top && edge == 0 && inset == 42 && gate.prepareTop(press, edge, inset);
+            return topPrepared;
+          }
       }
   );
   owner = &core;
@@ -456,12 +469,23 @@ void dropScenario(const QString &mode)
     // Do not pump the parent's event loop until these positions have all
     // arrived: readiness must make progress while the user keeps dragging.
     for (std::uint64_t sequence = 3; sequence <= 12; ++sequence) {
+      const bool inverse = mode == "drop-preparing-top-reverse" && sequence == 12;
       OriginalInputRecord move{
-          source.stream.epoch().id(), sequence, 200 + sequence, 0, OriginalInputMotion{top ? 1 : 0, top ? 0 : 1, 0}
+          source.stream.epoch().id(), sequence, 200 + sequence, 0,
+          OriginalInputMotion{
+              top && !clamped ? 1 : 0,
+              inverse ? 1
+              : top   ? -3
+                      : 1,
+              0
+          }
       };
       check(source.stream.push(move) && !gate.observe(move), "Pre-ready movement remains with the native owner");
       position->store(sequence);
-      core.capture({*source.stream.pop(), {{move.epoch, sequence, 0}, 1, false}});
+      const auto stamp = mode == "drop-preparing-top-mismatch" && sequence == 12 ? sequence - 1 : sequence;
+      core.capture({*source.stream.pop(), {{move.epoch, stamp, 0}, static_cast<std::uint8_t>(!clamped), top}});
+      if (clamped)
+        continue; // At a clamped edge there need not be any new legacy events.
       source.edge.motion.sequence = sequence;
       if (top)
         ++source.edge.destinationX;
@@ -718,6 +742,9 @@ int main(int argc, char **argv)
     for (const auto *mode :
          {"drop-preparing",
           "drop-preparing-top",
+          "drop-preparing-clamped-top",
+          "drop-preparing-top-reverse",
+          "drop-preparing-top-mismatch",
           "drop-preparing-queued",
           "drop-preparing-queued-top",
           "drop-preparing-queued-untranslated",

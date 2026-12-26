@@ -6,6 +6,7 @@
 
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 
 using namespace deskflow::windowshare;
 using namespace std::chrono_literals;
@@ -153,8 +154,18 @@ void deadlinesAndLifetime()
   );
   const auto result = f.join.pop(f.now + 54ms);
   check(result && result->window(), "fresh pair retains identity");
+  // WindowServer can annotate routing to the target again with a later
+  // timestamp but no second HID up. It must never create another release.
+  auto forwarded = Fixture::annotation(fresh);
+  ++forwarded.sourceTimestampNs;
   check(
-      !f.join.annotate(Fixture::annotation(fresh), f.now + 55ms), "duplicate successful annotation revokes ambiguity"
+      f.join.annotate(forwarded, f.now + 55ms) && !f.join.pop(f.now + 105ms) && result->live(),
+      "An annotation alone cannot fabricate a second release"
+  );
+  check(
+      !f.join.annotate(Fixture::annotation(fresh), f.now + 106ms) &&
+          std::string_view(f.join.failureName()) == "repeated-annotation",
+      "A duplicate at the exact original timestamp still revokes ambiguous identity"
   );
   check(
       !result->live() && !result->window() && f.stream.epoch().live(),

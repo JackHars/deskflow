@@ -31,9 +31,13 @@ bool wait(const std::function<bool()> &done, int budget = 1500)
 }
 struct Fixture
 {
-  WindowDragPreviewController::Paint paint{
-      QStringLiteral("org.deskflow.window.") + QString(64, 'a'), 4, 1, 8, {640, 480}
-  };
+  WindowDragPreviewController::Paint paint{QStringLiteral("org.deskflow.window.") + QString(64, 'a'),
+                                           4,
+                                           1,
+                                           8,
+                                           {640, 480},
+                                           {650, 510},
+                                           {{-800, 0, 1600, 900}}};
   bool visible = true, repaints = true, defer = false, wrongFrame = false;
   QRect frame;
   std::uint32_t revision = 0;
@@ -120,6 +124,37 @@ void placementAndDrop()
   const auto encoded = windowDragPreviewJson(reply);
   check(parseWindowDragPreviewReply(encoded).command == drop, "Network reply binding did not roundtrip");
 }
+void bottomEdge()
+{
+  Fixture fixture;
+  auto &paint = fixture.paint;
+  paint.client = {560, 334};
+  paint.outer = {582, 394};
+  paint.workAreas = {{0, 0, 1920, 1080}, {1920, 712, 2517, 1048}};
+  auto move = fixture.command();
+  move.x = 2250;
+  move.y = 1759;
+  check(paint.origin(move) == QPoint(1970, 1366), "Bottom edge failed to fit the decorated preview");
+  move.x = 100;
+  check(paint.origin(move) == QPoint(0, 686), "An output gap was treated as usable desktop");
+  move.x = 4440;
+  move.y = 680;
+  check(paint.origin(move) == QPoint(3855, 712), "Reserved edges were not excluded");
+  move.x = 2250;
+  move.y = 1759;
+  check(
+      fixture.controller->receive(move) && wait([&] { return !fixture.replies.empty(); }) &&
+          fixture.replies.back().ok && fixture.replies.back().frame.topLeft() == QPoint(1970, 1366) &&
+          fixture.replies.back().command == move,
+      "Exact placement did not retain the original pointer binding"
+  );
+  paint.workAreas.clear();
+  check(!paint.origin(move), "Missing desktop produced a placement");
+  paint.workAreas = {{-1280, -720, 1280, 720}};
+  check(paint.origin(move) == QPoint(-582, -394), "Negative work area lost its origin");
+  paint.outer = {1500, 750};
+  check(!paint.origin(move), "Oversized window was placed outside the output");
+}
 void coalescedMovement()
 {
   Fixture fixture;
@@ -193,6 +228,7 @@ int main(int argc, char **argv)
   QCoreApplication application(argc, argv);
   try {
     placementAndDrop();
+    bottomEdge();
     coalescedMovement();
     faults();
     std::puts(

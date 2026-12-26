@@ -321,6 +321,17 @@ private:
   std::atomic<CGEventType> m_eventTapDisabled{kCGEventNull};
 #if defined(BUILD_WINDOWSHARE) && BUILD_WINDOWSHARE
   std::shared_ptr<deskflow::windowshare::OriginalInputCaptureSource> m_originalInputCapture;
+  // Compare each physical output, including changes which leave the desktop
+  // bounding box alone. The private holding display never routes a cursor.
+  struct CursorOutput
+  {
+    double x, y, width, height, rotation;
+    int32_t mode;
+    CGDirectDisplayID mirror;
+    bool primary;
+    bool operator==(const CursorOutput &) const = default;
+  };
+  std::map<CGDirectDisplayID, CursorOutput> m_cursorOutputs;
   CFMachPortRef m_pointerAnnotationTap = nullptr;
   CFRunLoopSourceRef m_pointerAnnotationSource = nullptr;
 #endif

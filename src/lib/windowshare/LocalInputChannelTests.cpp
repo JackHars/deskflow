@@ -622,7 +622,7 @@ int rawChild(QCoreApplication &application, int descriptor, const QString &mode)
   else if (mode == "raw-version-seven")
     frame[5] = 7; // Real-release/drop status requires the explicit v8 contract.
   else if (mode == "raw-version-eight")
-    frame[5] = 9; // Dispatch measurements require the explicit v10 contract.
+    frame[5] = 10; // Earlier peers cannot recognize the preparatory top grip.
   else if (mode == "raw-role")
     frame[7] = 1;
   else if (mode == "raw-incarnation")
@@ -1225,7 +1225,7 @@ int childMain(QCoreApplication &application, int descriptor, const QString &mode
 
 void preflightValues()
 {
-  static_assert(LocalInputChannel::version == 10);
+  static_assert(LocalInputChannel::version == 11);
   static_assert(LocalInputChannel::headerBytes == 52 && LocalInputChannel::maxPayloadBytes == 320);
   static_assert(LocalInputChannel::offerPayloadBytes == 128 && LocalInputChannel::leasePayloadBytes == 192);
   static_assert(LocalInputChannel::maxOriginalPayloadBytes == 244);
@@ -1542,6 +1542,26 @@ void windowMove()
 void windowDrag()
 {
   const auto begin = fixtureDrag();
+  {
+    using Kind = LocalWindowDragStatus::Kind;
+    auto top = begin;
+    top.side = WindowDragEdgeSide::Top;
+    top.sourceY = top.source.y;
+    check(
+        validLocalWindowDragStatus({Kind::TopGrip, top, 42}) && !validLocalWindowDragStatus({Kind::TopGrip, top, 0}) &&
+            !validLocalWindowDragStatus({Kind::TopGrip, begin, 42}) &&
+            !validLocalWindowDragStatus({Kind::Ready, top, 42}),
+        "Only a top Begin may carry a native grip"
+    );
+    ++top.sourceY;
+    check(!validLocalWindowDragStatus({Kind::TopGrip, top, 42}), "Reject an interior drag position");
+    --top.sourceY;
+    top.source.height = 42;
+    check(!validLocalWindowDragStatus({Kind::TopGrip, top, 42}), "Reject a grip outside the source display");
+    top.source.height = 480;
+    top.returnOffer = 1;
+    check(!validLocalWindowDragStatus({Kind::TopGrip, top, 42}), "No Mac grip for a Viewer return");
+  }
   auto motion = begin;
   motion.kind = LocalWindowDrag::Kind::Motion;
   ++motion.sequence;

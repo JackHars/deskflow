@@ -51,7 +51,8 @@ The private channel's **v10** mapped-input barrier also reports cumulative
 dispatch measurements: the last handled Core frame, mapped record count and
 nanoseconds spent handling those records. A Host Pong carries these three
 unsigned 64-bit values only when mapped input was negotiated; other heartbeats
-remain empty. Both endpoints must use v10. The Core requires nondecreasing,
+remain empty. Both endpoints now use v11, which keeps those measurements
+and adds a local top-edge drag preparation status. The Core requires nondecreasing,
 bounded totals and an exact frame/count match for its outstanding barrier.
 Periodic replies cannot complete a later barrier, and each completed cost is
 consumed once.

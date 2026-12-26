@@ -699,7 +699,8 @@ bool LocalInputChannel::sendWindowDragStatus(const LocalWindowDragStatus &status
     return false;
   Writer out;
   out.number(static_cast<unsigned>(status.kind), 1);
-  out.number(0, 7);
+  out.number(status.topInset, 1);
+  out.number(0, 6);
   out.data += encodeWindowDrag(status.command);
   return send(Type::WindowDragStatus, out.data);
 }
@@ -1224,7 +1225,8 @@ void LocalInputChannel::receive(Type type, const QByteArray &payload)
     require(m_role == LocalInputRole::Core && supportsWindowDrag(), "Invalid window drag status sender or capability");
     LocalWindowDragStatus status;
     status.kind = static_cast<LocalWindowDragStatus::Kind>(in.number(1));
-    require(in.number(7) == 0, "Noncanonical window drag status flags");
+    status.topInset = static_cast<std::uint8_t>(in.number(1));
+    require(in.number(6) == 0, "Noncanonical window drag status flags");
     status.command = decodeWindowDrag(in);
     in.end();
     require(

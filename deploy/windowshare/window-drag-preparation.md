@@ -14,20 +14,40 @@ before a physical fixture or changing the user's running input session.
 
 ## Outbound production path
 
+The paired Mac Host with holding enabled prepares its **empty** private
+display when the negotiated drag connection and local code admission are
+ready. No window is selected or captured by that step. Both helper and Host
+must observe the requested layout. On macOS a transitional display can report
+the correct size one point above the requested origin for longer than the
+whole release budget. Stop and disconnect retire the idle display as well.
+The Mac backend compares the physical outputs individually, so adding the
+private display alone cannot invalidate an otherwise unchanged edge.
+
 1. The existing sole raw consumer joins the annotated native press to the
    Server's configured boundary. `LocalWindowDragCore` requires live capture,
    the exact press, Core TLS continuity, companion code admission and the
    immutable explicit Core-pin → WindowShare-pin policy.
-2. Private protocol **v10** negotiates `localInputWindowDragCapability` (16),
+2. Private protocol **v11** negotiates `localInputWindowDragCapability` (16),
    which requires pointer observation (8). Message **20** is **232 bytes**,
    Core → Host: Begin, Motion, Hold, Cancel, Drop or Finish. Message **21** is
-   **240 bytes**, Host → Core: Ready, Committed, Cancelled or Finished plus the
-   exact command binding. These have independent replay state; they do not
+   **240 bytes**, Host → Core with TopGrip, Ready, Committed, Cancelled or
+   Finished and the exact command binding. TopGrip alone uses byte 1 for a
+   positive native grip offset from the top of the physical source. It is
+   valid only for an outbound top-edge Begin. The remaining six reserved
+   bytes are zero. These messages have independent replay state and never
    prepare an input lease or advance original-input delivery counters.
 3. Host independently matches the prior joined down, both configured pins and
    its current authenticated WindowShare connection. NativeHost retains the
    exact AX/native window, process birth, ordinary titlebar hit, unchanged
    window extent and physical layout before starting provisional capture.
+   A window opened after connection can resolve its exact ScreenCaptureKit
+   object without refreshing the user's picker. Stream construction runs on
+   the capture queue. The Host continues consuming cancellations and checks
+   the live entry, press and native window again before starting the stream.
+   During this single-window preview the watchdog still checks source identity,
+   geometry, screen layout, permissions and capture. It defers the full scan
+   of other windows until the released frame can be committed. At that point
+   Host checks the associated surfaces before reserving any source mutation.
 4. Bridge requires negotiated `window-drag-preview-v1` and
    `window-drag-motion-v1`. The Viewer paints with provisional no-focus/show
    hints and denies all input before commit. Its grip offset comes from the
@@ -35,18 +55,31 @@ before a physical fixture or changing the user's running input session.
    socket and exact owned Wayland association. An acknowledgement requires
    native placement, an actual later Qt paint and an exact native frame/revision
    recheck. No peer-supplied PID or unrelated window can be addressed.
+   The lower edge of Ubuntu can lie in a gap between mixed-scale outputs.
+   Choose the nearest available screen rectangle that fits the decorated
+   window and constrain the request before asking Mutter to move it.
 5. Core arms the original capture adapter's movement-only gate after Ready.
-   While that first preview is preparing, retain only the latest boundary
-   candidate; keep Begin/Hold at the exact initial position until its Ready
-   arrives. Otherwise continuous movement can supersede every in-flight paint
-   acknowledgement and prevent arming. After exact readiness and fresh admission,
-   forward the retained latest position once, preserving its original sequence.
+   During startup, Begin and Hold name the same initial position so continued
+   movement cannot supersede the first paint. Core retains one latest mapped
+   position. At the top edge the native cursor stops advancing vertically.
+   Core also retains one vertical position and sequence from the continuing
+   original deltas, including events with no legacy translation. It combines
+   that height with the mapped horizontal position once, within the capture
+   prefix returned at arming. Reversal before paint cancels preparation.
    Only held left-button movement for that exact press is withheld before
    native/legacy dispatch. The preserved raw deltas still reach the sole
    consumer and move the preview. Every original button transition passes.
    The gate has a 350 ms deadman; Core polls every 25 ms and sends Hold at most
    every 100 ms. The absolute drag budget is 30 seconds. Crossing back over the
    entry edge cancels the preview and resumes the original native drag.
+   AppKit keeps a dragged title bar below the Mac menu bar. After TopGrip,
+   Core moves the cursor from the edge to that exact local grip and keeps
+   the vertical coordinate of the native drag there while preview startup
+   continues. The original motion is captured first. AppKit still receives
+   the drag and Deskflow sees the configured edge. This constraint expires
+   after 350 ms without renewal and cannot be revived by a late paint.
+   After paint the Host revalidates the live native grip. Buttons are never
+   posted or rewritten. The release must still identify the original window.
 6. Real up ends motion holding. Core joins that exact raw release to the
    independently annotated window up and Server's Local button dispatch.
    Server retains a bounded release reservation whose producer-sequence fence
@@ -100,6 +133,15 @@ silently ignored. Every real up retains the existing independent release joins.
 sequence and returned native prefix, or failed admission. `drag.motion.capture`
 records an unexpected native movement beyond that prefix. These are lifecycle
 diagnostics, not per-motion logging or a new input-authority mechanism.
+
+For a supervised diagnostic run, set
+`DESKFLOW_WINDOWSHARE_DRAG_DIAGNOSTICS=1` before starting Mac Core. This
+also forwards Host diagnostics into the private session log. Follow
+`drag.display`, `drag.top`, `drag.preview`, `drag.motion.arm`, `drag.release`,
+`drag.drop`, `source.commit`, the ordinary Server switch and `source.restore`.
+A second routing annotation with a later timestamp cannot create another raw
+button. An exact duplicate of a joined event still revokes pointer identity.
+Count actual deliveries separately at the receiving application.
 
 ## Return production path
 
@@ -163,13 +205,14 @@ Relevant test targets are `ServerTests`, `windowshare-drag-coordinator-tests`,
 Viewer/Bridge tests use `QT_QPA_PLATFORM=offscreen`; they post no desktop input.
 Use a separately ad-hoc-signed copy when macOS refuses an unsigned executable.
 
-The real private-channel coordinator suite has 53 child-process scenarios:
+The private-channel coordinator suite exercises separate child processes for
 preparation/ownership/lifetime failures plus normal drop, raw-up/Server ordering,
 wrong annotated window, wrong route, newer input, native denial, transfer failure
 and missing commit. Return cases also cover both native/Core release orderings,
 missing native release, native cancellation, original-route mismatch, newer input,
 failed final transfer and unannotated remote pointer metadata. Continuous
-preparation covers right/top edges, latest-position coalescing, queued native
+preparation covers right/top edges, clamped vertical travel, reversal,
+mismatched stamps, latest-position coalescing, queued native
 motion (including zero-part legacy translation), exact capture prefixes,
 interrupted arming, early release and rejection after actual suppression loss.
 The motion-gate suite also races the producer and coordinator 2,000 times, with
@@ -188,8 +231,10 @@ python3 deploy/windowshare/gnome-window-drag-tests.py \
 Use only the isolated GNOME 50 container described by
 `gnome-provider-container.sh`: private session/system buses, private settings,
 headless monitor and software rendering, with no user display or input mounts.
-The harness checks the actual production Viewer and native compositor tokens,
-not simulated Qt global positions. Its synthetic EI events remain inside that
+The harness places the production Viewer at an interior position, then at
+the bottom edge using its actual Qt decorations and monitor geometry. It
+requires a new paint, an unchanged placement revision and the same native
+window and surface across commit. Its synthetic EI events remain inside that
 owned compositor. Results and exact source/binary hashes are in `TESTING.md`.
 
 ## Remaining acceptance
@@ -200,6 +245,6 @@ owned compositor. Results and exact source/binary hashes are in `TESTING.md`.
       delayed first frame and exact original down/up counts.
 - [ ] Arbitrary native/browser/Electron application titlebar compatibility.
 
-Use [h07-edge-drag.md](h07-edge-drag.md) for the deferred attended verification.
-The owned AppKit native titlebar eligibility run passes physically. It does not
-satisfy the movement-hold or end-to-end H07 tests; those remain NOT_RUN.
+Follow [h07-edge-drag.md](h07-edge-drag.md) for attended verification.
+The automated outbound drops exercised the native hold, preview and release
+on the real desktops. Record human input and interactive drag-back separately.

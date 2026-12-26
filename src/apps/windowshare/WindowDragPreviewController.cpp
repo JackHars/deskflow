@@ -3,10 +3,63 @@
  * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
  */
 #include "WindowDragPreviewController.h"
+#include <QGuiApplication>
 #include <QPointer>
+#include <QScreen>
+#include <QWindow>
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <utility>
 
 namespace deskflow::windowshare {
+WindowDragPreviewController::Paint WindowDragPreviewController::Paint::fromWindow(
+    const QWindow &window, QString association, std::uint64_t geometry, std::uint64_t serial, std::uint64_t surface
+)
+{
+  QList<QRect> workAreas;
+  for (auto *screen : QGuiApplication::screens())
+    workAreas.append(screen->availableGeometry());
+  // QWidget::frameGeometry() can omit Wayland client-side decorations.
+  const auto client = window.size();
+  const auto outer = QRect(QPoint{}, client).marginsAdded(window.frameMargins()).size();
+  return {std::move(association), geometry, serial, surface, client, outer, std::move(workAreas)};
+}
+
+std::optional<QPoint> WindowDragPreviewController::Paint::origin(const WindowDragPreviewCommand &command) const
+{
+  // Mutter constrains programmatic moves to the work area. At the bottom
+  // edge, putting the titlebar under the pointer would put nearly the entire
+  // window offscreen. Fit the decorated preview before asking for an exact
+  // move. The request, native readback and subsequent paint must still agree.
+  if (client.isEmpty() || outer.width() < client.width() || outer.height() < client.height())
+    return {};
+  const auto x = std::int64_t(command.x) - qRound(command.anchorX * client.width());
+  const auto y = std::int64_t(command.y) - qRound(command.anchorY * client.height());
+  if (x < INT32_MIN || x > INT32_MAX || y < INT32_MIN || y > INT32_MAX)
+    return {};
+  // The Core desktop bounds can include gaps between mixed-scale outputs.
+  // Choose the nearest real work area, never a point in the bounding gap.
+  double closest = std::numeric_limits<double>::infinity();
+  std::optional<QPoint> result;
+  for (const auto &area : workAreas) {
+    if (area.width() < outer.width() || area.height() < outer.height())
+      continue;
+    const auto distance = std::hypot(
+        double(command.x) - std::clamp(command.x, area.left(), area.right()),
+        double(command.y) - std::clamp(command.y, area.top(), area.bottom())
+    );
+    if (distance >= closest)
+      continue;
+    closest = distance;
+    result = QPoint(
+        std::clamp(int(x), area.left(), area.left() + (area.width() - outer.width())),
+        std::clamp(int(y), area.top(), area.top() + (area.height() - outer.height()))
+    );
+  }
+  return result;
+}
+
 WindowDragPreviewController::WindowDragPreviewController(Providers providers, QObject *parent)
     : QObject(parent),
       m_providers(std::move(providers))
@@ -74,12 +127,11 @@ bool WindowDragPreviewController::native(
     return false;
   GnomeWindowDragRequest request{0, command.drag, command.sequence, m_surface->association, action, 0, 0};
   if (action == GnomeWindowDragAction::Place) {
-    const auto x = std::int64_t(command.x) - qRound(command.anchorX * m_surface->client.width());
-    const auto y = std::int64_t(command.y) - qRound(command.anchorY * m_surface->client.height());
-    if (x < INT32_MIN || x > INT32_MAX || y < INT32_MIN || y > INT32_MAX)
+    const auto origin = m_surface->origin(command);
+    if (!origin)
       return false;
-    request.x = static_cast<int>(x);
-    request.y = static_cast<int>(y);
+    request.x = origin->x();
+    request.y = origin->y();
   }
   m_busy = true;
   const auto generation = m_generation;

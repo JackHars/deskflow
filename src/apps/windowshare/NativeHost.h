@@ -34,6 +34,9 @@ public:
   static void requestPermissions();
   bool recover();
   void setHoldingDisplayEnabled(bool enabled);
+  // Prepare an empty, owned display after the private drag session is
+  // admitted. Never touches a source. restoreAll() also retires an idle one.
+  void prepareWindowDragDisplay();
   // Negotiated per connection before export. Legacy peers retain local return
   // for associated children instead of receiving unknown session metadata.
   void setWindowFamiliesEnabled(bool enabled);
@@ -53,6 +56,10 @@ public:
   // observeWindowPointer retains an exact real up without committing. Drop
   // additionally requires the coordinator's explicit release and final paint.
   std::optional<Owner> prepareWindowDrag(const WindowDragBinding &binding);
+  std::optional<std::int32_t> topWindowGripY(const WindowDragBinding &binding) const;
+  // Keep the original native grip under the local cursor while Core routes
+  // held motion above the menu bar. Does not post any event or change a button.
+  bool retainTopWindowGrip(const WindowDragBinding &binding);
   bool releaseWindowDrag(const WindowDragBinding &binding, const WindowDragRelease &release);
   void cancelWindowDrag(const WindowDragBinding &binding);
   // Return preparation is read-only. The exact retained remote source and

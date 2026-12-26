@@ -5,6 +5,7 @@
 #include "LocalInputSession.h"
 #include "LifecycleDiagnostics.h"
 #include "LocalInputCodeAdmission.h"
+#include "WindowDragDiagnostics.h"
 #ifdef __APPLE__
 #include "platform/OriginalInputCaptureSource_mac.h"
 #endif
@@ -231,11 +232,16 @@ void LocalInputCoreSession::drainCapturedInput()
     return;
   }
   const auto epoch = source->epoch();
-  const auto pointerLost = [&] {
+  const auto pointerLost = [&](const char *cause, bool stopping = false) {
     m_windowDragEdgeJoin.revoke();
     if (m_pointerNotificationsStopped)
       return;
     m_pointerNotificationsStopped = true;
+    if (windowDragDiagnosticsEnabled())
+      windowDragDiagnostic(
+          "drag.pointer", stopping ? "stopped" : "failed", "Pointer observation stream stopped",
+          {{"cause", QString::fromLatin1(cause)}}
+      );
     if (m_channel && m_channel->supportsWindowPointer())
       m_channel->sendWindowPointer({});
   };
@@ -279,7 +285,7 @@ void LocalInputCoreSession::drainCapturedInput()
     m_captureBarrier.reset();
     if (m_pointerJoin) {
       m_pointerJoin->revoke();
-      pointerLost();
+      pointerLost("capture", retained.reason() == OriginalInputRevocation::Stopped);
     }
     return;
   }
@@ -299,7 +305,7 @@ void LocalInputCoreSession::drainCapturedInput()
   } else if (m_pointerJoin) {
     m_pointerJoin->revoke();
     const auto lifetime = m_callbackLifetime;
-    pointerLost();
+    pointerLost("annotation-source");
     if (!*lifetime)
       return;
   }
@@ -383,7 +389,7 @@ void LocalInputCoreSession::drainCapturedInput()
   if (m_pointerJoin) {
     if (!m_pointerJoin->live()) {
       const auto lifetime = m_callbackLifetime;
-      pointerLost();
+      pointerLost(m_pointerJoin->failureName());
       if (!*lifetime)
         return;
     }
@@ -411,10 +417,15 @@ void LocalInputCoreSession::drainCapturedInput()
             position.y
         };
         const bool sent = m_channel->sendWindowPointer(observation);
+        if (windowDragDiagnosticsEnabled())
+          windowDragDiagnostic(
+              "drag.pointer", sent ? "sent" : "failed", "Joined native pointer observations",
+              {{"press", button.down}, {"identified", bool(observation.window)}}
+          );
         if (!*lifetime)
           return;
         if (!sent) {
-          pointerLost();
+          pointerLost("channel");
           if (!*lifetime)
             return;
         }
@@ -429,6 +440,8 @@ void LocalInputCoreSession::drainCapturedInput()
   const auto generation = edge ? edge->boundary.generation() : 0;
   const auto sequence = edge ? edge->boundary.edge().motion.sequence : 0;
   if (generation != m_windowDragEdgeGeneration || sequence != m_windowDragEdgeSequence) {
+    if (generation != m_windowDragEdgeGeneration)
+      windowDragDiagnostic("drag.candidate", generation ? "observed" : "retired", "Joined press and server edge");
     m_windowDragEdgeGeneration = generation;
     m_windowDragEdgeSequence = sequence;
     const auto callback = onWindowDragEdge;

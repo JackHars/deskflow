@@ -49,6 +49,65 @@ void cycle()
   gate.cancel();
   check(!gate.observe(move(6), now + 220ms) && !gate.arm({7, 5, 0}, now + 220ms), "cancel is terminal per press");
 }
+void topPreparation()
+{
+  const auto now = WindowDragMotionGate::Clock::now();
+  const OriginalInputStamp press{7, 1, 1};
+  WindowDragMotionGate gate(7);
+  check(!gate.prepareTop(press, 0, 42, now), "No preparation without an actual press");
+  check(!gate.observe(down(), now) && !gate.topGrip(0, -2, now), "Press alone cannot constrain the pointer");
+  check(
+      !gate.prepareTop({8, 1, 1}, 0, 42, now) && !gate.prepareTop(press, 0, 0, now) &&
+          !gate.prepareTop(press, INT32_MAX, 42, now),
+      "Reject a foreign capture epoch, empty grip or overflow"
+  );
+  check(gate.prepareTop(press, -900, 42, now), "Exact press may prepare a top edge on a negative display");
+  check(!gate.observe(move(2), now), "Native movement is still delivered before paint");
+  const auto grip = gate.topGrip(-900, -9, now);
+  check(grip && grip->edge == -900 && grip->grip == -858, "Only vertical pressure is constrained");
+  check(
+      gate.prepareTop(press, -900, 42, now + 200ms) && gate.topGrip(-858, 0, now + 400ms),
+      "Live owner may refresh the retained native grip"
+  );
+  check(
+      gate.arm(press, now + 401ms) && !gate.topGrip(-900, -9, now + 402ms) &&
+          !gate.prepareTop(press, -900, 42, now + 402ms) && gate.observe(move(3), now + 403ms),
+      "Ready replaces native preparation with the exact held-motion gate"
+  );
+  check(!gate.observe(up(4), now + 404ms), "Physical release passes after preparation");
+  for (int scenario = 0; scenario < 7; ++scenario) {
+    WindowDragMotionGate interrupted(7);
+    interrupted.observe(down(), now);
+    check(interrupted.prepareTop(press, 0, 42, now), "Prepare interruption");
+    switch (scenario) {
+    case 0:
+      interrupted.cancel();
+      break;
+    case 1:
+      interrupted.stop();
+      break;
+    case 2:
+      check(!interrupted.topGrip(2, 2, now), "Reverse movement remains native");
+      break;
+    case 3:
+      check(!interrupted.topGrip(45, -3, now), "Off-edge input remains native");
+      break;
+    case 4:
+      check(!interrupted.observe(up(2), now), "Early up remains native");
+      break;
+    case 5:
+      check(!interrupted.topGrip(0, -5, now + 350ms), "Expired preparation cannot adjust motion");
+      break;
+    case 6:
+      break; // No further movement before a delayed first paint.
+    }
+    check(!interrupted.arm(press, now + (scenario == 6 ? 350ms : 1ms)), "Late paint cannot arm a lost preparation");
+    check(
+        !interrupted.topGrip(0, -1, now + 351ms) && !interrupted.prepareTop(press, 0, 42, now + 352ms),
+        "Cancelled preparation cannot be revived"
+    );
+  }
+}
 void expiryAndInterruption()
 {
   for (int scenario = 0; scenario < 8; ++scenario) {
@@ -153,6 +212,7 @@ int main()
 {
   try {
     cycle();
+    topPreparation();
     expiryAndInterruption();
     capturePrefix();
     concurrentPrefix();

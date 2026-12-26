@@ -27,6 +27,7 @@
 #include "windowshare/LocalInputSession.h"
 #include "windowshare/LocalWindowDragCoordinator.h"
 #include "windowshare/OriginalInputCoordinator.h"
+#include "windowshare/WindowDragDiagnostics.h"
 #endif
 
 #if defined(Q_OS_WIN)
@@ -199,7 +200,7 @@ int main(int argc, char **argv)
       LocalInputCompanionLimits limits;
       limits.gracefulMs = 5000;
       limits.terminateMs = 5000;
-      limits.forwardStandardError = bool(inputEvidenceRuntime);
+      limits.forwardStandardError = bool(inputEvidenceRuntime) || windowDragDiagnosticsEnabled();
       inputSession = LocalInputCoreSession::start(
           std::move(*inputBootstrap->pair), inputHostConfiguration->hostArguments(), &failure, limits
       );
@@ -264,7 +265,11 @@ int main(int argc, char **argv)
                   return source->epoch().live() && source->windowDragMotionGate().refresh(press);
                 },
                 [source = inputSession->captureSource()] { source->windowDragMotionGate().cancel(); },
-                inputSession->windowDragEdgeMailbox()
+                inputSession->windowDragEdgeMailbox(),
+                [source =
+                     inputSession->captureSource()](OriginalInputStamp press, std::int32_t edge, std::uint8_t inset) {
+                  return source->prepareTopGrip(press, edge, inset);
+                }
             }
         );
         inputSession->onCapturedInput = [&windowDrag](const auto &input) {

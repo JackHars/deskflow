@@ -79,8 +79,27 @@ def run(binary, output):
                                     (session, generation, token, association, 1, 1, "place", 160, 90))
             require(placed.get("available") and (placed["x"], placed["y"]) == (160, 90),
                     f"Native preview placement failed: {placed}")
+            # Enter from the bottom, as a Mac title bar dragged up into Ubuntu
+            # does. Use the production Qt margins and screen geometry. Mutter
+            # must accept the exact request and retain it across a fresh paint.
+            x, y = prepared["bottomX"], prepared["bottomY"]
+            bottom, = provider.call("WindowDragPreview", "(sussttsii)",
+                                    (session, generation, token, association, 1, 2, "place", x, y))
+            require(bottom.get("available") and (bottom["x"], bottom["y"]) == (x, y)
+                    and y + bottom["height"] - 1 <= prepared["screenBottom"],
+                    f"Native bottom-edge placement failed: {bottom}")
+            commands.write_text("bottom")
+            repainted = common.wait_for(processes, lambda: stage("bottom"), "bottom-edge paint", retry_errors=False)
+            require(int(repainted["paint"]) > int(prepared["paint"])
+                    and all(repainted[key] == prepared[key] for key in ("association", "surface", "resource")),
+                    "Bottom-edge placement lost the original painted surface")
+            verified, = provider.call("WindowDragPreview", "(sussttsii)",
+                                      (session, generation, token, association, 1, 2, "verify", 0, 0))
+            require(all(bottom[key] == verified[key] for key in ("x", "y", "width", "height", "revision")),
+                    "The native preview moved during repaint")
+            report["bottomEdge"] = {"viewer": repainted, "placement": bottom, "verified": verified}
             provider.call("WindowDragPreview", "(sussttsii)",
-                          (session, generation, token, association, 1, 1, "finish", 0, 0))
+                          (session, generation, token, association, 1, 2, "finish", 0, 0))
             before, = provider.call("GetViewer", "(sus)", (session, generation, token))
             report["before"] = {"viewer": prepared, "native": before, "placement": placed}
             commands.write_text("commit")

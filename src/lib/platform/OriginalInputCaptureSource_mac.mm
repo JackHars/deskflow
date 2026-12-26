@@ -67,6 +67,32 @@ bool OriginalInputCaptureSource::start() noexcept
          m_stream.epoch().live();
 }
 
+bool OriginalInputCaptureSource::prepareTopGrip(
+    OriginalInputStamp press, std::int32_t edge, std::uint8_t inset
+) noexcept
+{
+  if (!epoch().live())
+    return false;
+  if (press.sequence == m_preparedTopPress)
+    return m_dragMotion.prepareTop(press, edge, inset);
+  CGEventRef event = CGEventCreate(nullptr);
+  if (!event)
+    return false;
+  const auto cursor = CGEventGetLocation(event);
+  CFRelease(event);
+  if (cursor.y < edge || cursor.y >= double(edge) + 2 || !m_dragMotion.prepareTop(press, edge, inset))
+    return false;
+  // Changing a dragged event's AppKit location alone leaves the underlying
+  // HID cursor at y=0. Keep both on the real title bar so the eventual
+  // unmodified up can still identify the exact original window.
+  m_preparedTopPress = press.sequence;
+  if (!epoch().live() || !CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft) ||
+      CGWarpMouseCursorPosition({cursor.x, double(edge) + inset}) != kCGErrorSuccess) {
+    m_dragMotion.cancel();
+    return false;
+  }
+  return true;
+}
 OriginalInputStamp OriginalInputCaptureSource::beginCapture(CGEventType type, CGEventRef event) noexcept
 {
   m_suppressMotion = false;

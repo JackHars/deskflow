@@ -2848,6 +2848,87 @@ void ServerTests::windowDragDrop_realReleaseBeforeCursorTransfer()
     }
 }
 
+void ServerTests::windowDragDrop_localReleaseWithDispatcher_data()
+{
+  QTest::addColumn<bool>("dispatchFirst");
+  QTest::addColumn<bool>("uncertain");
+  QTest::addColumn<bool>("wrongButton");
+  QTest::addColumn<bool>("newerInput");
+  QTest::newRow("capture first") << false << false << false << false;
+  QTest::newRow("dispatch first") << true << false << false << false;
+  QTest::newRow("uncertain release") << false << true << false << false;
+  QTest::newRow("mismatched button") << false << false << true << false;
+  QTest::newRow("next input already captured") << true << false << false << true;
+}
+
+void ServerTests::windowDragDrop_localReleaseWithDispatcher()
+{
+  using namespace deskflow::windowshare;
+  QFETCH(bool, dispatchFirst);
+  QFETCH(bool, uncertain);
+  QFETCH(bool, wrongButton);
+  QFETCH(bool, newerInput);
+  OriginalDispatchFixture f;
+  auto &server = *f.server;
+  QVERIFY(f.config.connect("primary", Direction::Top, 0, 1, "first", 0, 1));
+  QVERIFY(server.setConfig(f.config));
+  server.m_disableLockToComputer = false;
+  f.first->authenticate();
+  f.clear();
+  auto position = std::make_shared<std::atomic<std::uint64_t>>(1);
+  auto mailbox = std::make_shared<WindowDragEdgeMailbox>();
+  QVERIFY(mailbox->bindCapture(f.stream.epoch(), position));
+  QVERIFY(server.setWindowDragEdgeMailbox(mailbox));
+  QVERIFY(f.install()); // Production queues even local buttons before choosing their route.
+  f.platform->mouseHeld = true;
+  IPlatformComputer::ButtonInfo button(1, 0);
+  IPlatformComputer::MotionInfo point{500, 0};
+  const auto down = f.capture(OriginalInputButton{0, true, 1});
+  QVERIFY(f.inbox->publish(down));
+  QVERIFY(f.dispatch(EventTypes::PrimaryComputerButtonDown, &button, down));
+  position->store(2);
+  const auto move = f.capture(OriginalInputMotion{0, -10, 0}, 1, true);
+  QVERIFY(f.inbox->publish(move));
+  QVERIFY(f.dispatch(EventTypes::PrimaryComputerMotionOnPrimary, &point, move));
+  const auto edge = mailbox->read();
+  QVERIFY(edge && edge->edge().side == WindowDragEdgeSide::Top);
+  QVERIFY(!mailbox->readRelease() && !server.selectedPeer());
+
+  position->store(newerInput ? 4 : 3);
+  const auto up = f.capture(OriginalInputButton{std::uint8_t(wrongButton), false, 0}, 1, uncertain);
+  f.platform->mouseHeld = false;
+  if (!dispatchFirst)
+    QVERIFY(f.inbox->publish(up));
+  QVERIFY(f.dispatch(EventTypes::PrimaryComputerButtonUp, &button, up));
+  if (dispatchFirst) {
+    QVERIFY(!mailbox->readRelease() && !server.selectedPeer());
+    QVERIFY(f.inbox->publish(up));
+    server.drainOriginalInput();
+  }
+  const auto released = mailbox->readRelease();
+  for (unsigned i = 1; i <= 3; ++i) {
+    const auto route = f.routes->pop();
+    QVERIFY(route && route->stamp.sequence == i);
+    QCOMPARE(
+        route->outcome,
+        i == 3 && (wrongButton || uncertain) ? OriginalInputRouteOutcome::NoSend : OriginalInputRouteOutcome::Local
+    );
+  }
+  QVERIFY(!f.routes->pop() && f.first->take().isEmpty());
+  QVERIFY(!server.selectedPeer());
+  if (uncertain || wrongButton || newerInput) {
+    QVERIFY(!released && !mailbox->read());
+    return;
+  }
+  QVERIFY(released && released->live());
+  QVERIFY(mailbox->requestTransfer(*released, 500, 600));
+  server.drainWindowDragTransfer();
+  const auto result = mailbox->transferResult();
+  QVERIFY(result && result->switched && server.selectedPeer());
+  const auto bytes = f.first->take();
+  QVERIFY(!bytes.contains("DMDN") && !bytes.contains("DMUP"));
+}
+
 void ServerTests::windowDragEdge_revokesOnReleaseAndTopology()
 {
   using namespace deskflow::windowshare;

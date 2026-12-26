@@ -25,6 +25,7 @@ public:
     std::function<bool(OriginalInputStamp)> refreshMotion;
     std::function<void()> cancelMotion;
     std::shared_ptr<WindowDragEdgeMailbox> mailbox;
+    std::function<bool(OriginalInputStamp, std::int32_t, std::uint8_t)> prepareTop;
   };
   LocalWindowDragCore(LocalInputChannel &, LocalInputPeerPolicy, std::function<bool()> admission);
   LocalWindowDragCore(LocalInputChannel &, LocalInputPeerPolicy, Providers);
@@ -55,6 +56,7 @@ public:
     std::function<void(const WindowDragBinding &)> cancel;
     std::function<bool(const WindowDragBinding &, const LocalWindowDrag &, const WindowDragRelease &)> drop;
     std::function<void(const WindowDragBinding &)> finish;
+    std::function<std::optional<std::int32_t>(const WindowDragBinding &)> topGrip;
   };
   LocalWindowDragHost(LocalInputChannel &, LocalInputPeerPolicy, Providers);
   ~LocalWindowDragHost();
