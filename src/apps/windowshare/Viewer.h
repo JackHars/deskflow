@@ -220,6 +220,7 @@ protected:
 private:
   Viewer(std::uint64_t session, std::uint64_t epoch, const QJsonObject &metadata, QWidget *parent, bool blank);
   void applyWindowFrame(const QJsonObject &metadata, QSizeF source, bool firstMetadata);
+  void setLiveDragFlags(Qt::WindowFlags flags);
   void paintWindowFrame(QPainter &painter);
   void notifyDragFrame();
   bool m_dragFramePending = false;

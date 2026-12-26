@@ -31,15 +31,55 @@ common = qt.common
 require = common.require
 
 
-def run(binary, output, *, retina=False, scale=1.0, ultrawide=False):
+def exercise_return_grab(processes, provider, ei, session, generation, token, association, native):
+    """Prove Mutter receives a real title-bar drag on the promoted surface."""
+    owner, = provider.bus("GetNameOwner", "(s)", (common.SERVICE,))
+    events = []
+    subscription = provider.connection.signal_subscribe(
+        owner, common.SERVICE, "WindowDragChanged", common.OBJECT, None, provider.Gio.DBusSignalFlags.NONE,
+        lambda _bus, _sender, _path, _interface, _signal, values: events.append(values.unpack()))
+
+    def phase(name):
+        context = provider.GLib.MainContext.default()
+        for _ in range(32):
+            if not context.pending():
+                break
+            context.iteration(False)
+        return next((event[3] for event in events if event[:3] == (session, generation, association)
+                     and event[3].get("phase") == name), None)
+
+    left, top, width, _ = native["frameRect"]
+    x, y = int(left + width / 2), int(top + 11)
+    try:
+        ei.sync(f"M {{request}} {x} {y}")
+        ei.sync("D {request}")
+        try:
+            ei.sync(f"M {{request}} {x} {y + 24}")
+            began = common.wait_for(processes, lambda: phase("begin"), "committed Mac title bar grab", timeout=3)
+            ei.sync(f"M {{request}} {x} {y + 48}")
+            moved = common.wait_for(processes, lambda: phase("motion"), "native downward drag", timeout=3)
+        finally:
+            ei.sync("U {request}")
+        ended = common.wait_for(processes, lambda: phase("end"), "native drag release", timeout=3)
+        after, = provider.call("GetViewer", "(sus)", (session, generation, token))
+        require(all(after.get(key) == native[key] for key in ("surface", "window")) and
+                began["grab"] == moved["grab"] == ended["grab"] and
+                began["sequence"] < moved["sequence"] < ended["sequence"] and ended["buttonReleased"] is True
+                and after["frameRect"][1] > top, f"The original committed window did not move: {events}, {after}")
+        return {"begin": began, "motion": moved, "end": ended, "after": after}
+    finally:
+        provider.connection.signal_unsubscribe(subscription)
+
+
+def run(binary, output, *, retina=False, scale=1.0, ultrawide=False, split=False):
     output.mkdir(parents=True, exist_ok=False)
-    retina = retina or ultrawide
+    retina = retina or ultrawide or split
     screen_width, screen_height = (3440, 1440) if ultrawide else (1280, 720)
     logical = [2517, 1048] if ultrawide else [560, 334]
     pixels = [3840, 1598] if ultrawide else [1120, 668]
     report = {"status": "failed", "scope": "owned production Qt Viewer in private headless GNOME50",
               "physicalInput": False, "productionInputAuthority": False, "retina": retina, "qtScale": scale,
-              "ultrawide": ultrawide}
+              "ultrawide": ultrawide, "split": split}
     try:
         with tempfile.TemporaryDirectory(prefix="deskflow-native-drag-") as directory, contextlib.ExitStack() as cleanup:
             root = Path(directory)
@@ -61,7 +101,10 @@ def run(binary, output, *, retina=False, scale=1.0, ultrawide=False):
                 os.close(fd)
             report["eiDevice"] = ei.event("ready")
             ei.sync("M {request} 0 360")
-            ei.sync("M {request} 640 360")
+            # Leave the real test seat inside the future bottom-edge preview.
+            # An empty input region that lasts until commit can leave Mutter
+            # targeting the background until the cursor exits the window.
+            ei.sync("M {request} 640 530" if split else "M {request} 640 360")
             ei.sync("E {request}")
             size = f"{pixels[0]}x{pixels[1]}" if retina else "640x480"
             frame = subprocess.run(
@@ -73,7 +116,7 @@ def run(binary, output, *, retina=False, scale=1.0, ultrawide=False):
             frame_path.write_bytes(frame.stdout)
             arguments = [str(frame_path), str(commands), str(events)]
             if retina:
-                arguments.append("--ultrawide" if ultrawide else "--retina")
+                arguments.append("--split" if split else "--ultrawide" if ultrawide else "--retina")
             token, = provider.call("LaunchViewer", "(susas)", (session, generation, str(binary), arguments))
 
             def stage(name):
@@ -136,6 +179,10 @@ def run(binary, output, *, retina=False, scale=1.0, ultrawide=False):
                           (session, generation, token, association, 1, 2, "finish", 0, 0))
             before, = provider.call("GetViewer", "(sus)", (session, generation, token))
             report["before"] = {"viewer": prepared, "native": before, "placement": placed}
+            if split:
+                left, top, width, height = before["frameRect"]
+                require(left < before["pointerX"] < left + width and top < before["pointerY"] < top + height,
+                        "Return-grab regression must start with the pointer already over the preview")
             commands.write_text("commit")
             committed = common.wait_for(processes, lambda: stage("committed"), "painted committed viewer",
                                         retry_errors=False)
@@ -146,6 +193,9 @@ def run(binary, output, *, retina=False, scale=1.0, ultrawide=False):
             require(all(before.get(key) and before[key] == after.get(key) for key in ("window", "surface", "frameRect")),
                     "Commit replaced or moved the native preview window")
             provider.call("WatchWindowDrag", "(sussb)", (session, generation, token, association, True))
+            if split:
+                report["returnGrab"] = exercise_return_grab(
+                    processes, provider, ei, session, generation, token, association, after)
             provider.call("WatchWindowDrag", "(sussb)", (session, generation, token, association, False))
             report["committedWindowCanBeWatched"] = True
             if ultrawide:
@@ -178,8 +228,11 @@ if __name__ == "__main__":
     parser.add_argument("--fixture", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--retina", action="store_true", help="Use a 2x video frame with synthetic Mac controls")
+    parser.add_argument("--split", action="store_true", help="Promote a blank split surface and grab its Mac title bar")
     parser.add_argument("--ultrawide", action="store_true", help="Use a capped Retina window on a 3440x1440 monitor")
     parser.add_argument("--scale", type=float, choices=(1, 1.25, 4 / 3), default=1.0)
     args = parser.parse_args()
+    if args.split and args.ultrawide:
+        parser.error("--split and --ultrawide use different source sizes")
     raise SystemExit(run(args.fixture.resolve(), args.output.resolve(), retina=args.retina,
-                         scale=args.scale, ultrawide=args.ultrawide))
+                         scale=args.scale, ultrawide=args.ultrawide, split=args.split))

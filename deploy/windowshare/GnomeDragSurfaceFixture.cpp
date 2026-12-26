@@ -20,8 +20,9 @@ using namespace deskflow::windowshare;
 int main(int argc, char **argv)
 {
   QApplication app(argc, argv);
+  const bool split = argc == 5 && app.arguments().last() == "--split";
   const bool wide = argc == 5 && app.arguments().last() == "--ultrawide";
-  const bool retina = wide || (argc == 5 && app.arguments().last() == "--retina");
+  const bool retina = split || wide || (argc == 5 && app.arguments().last() == "--retina");
   if ((argc != 4 && !retina) || app.platformName() != QLatin1String("wayland"))
     return 2;
   QFile frame(QString::fromLocal8Bit(argv[1])), output(QString::fromLocal8Bit(argv[3]));
@@ -47,7 +48,8 @@ int main(int argc, char **argv)
   };
   if (retina)
     fixture::addMacControls(metadata);
-  Viewer viewer(1, 1, metadata);
+  auto surface = split ? Viewer::prepareDragSurface(-1) : std::make_unique<Viewer>(1, 1, metadata);
+  Viewer &viewer = *surface;
   const auto report = [&](QJsonObject event) {
     output.write(QJsonDocument(event).toJson(QJsonDocument::Compact) + '\n');
     output.flush();
@@ -144,7 +146,23 @@ int main(int argc, char **argv)
     report({{"error", "fixture deadline"}});
     app.exit(1);
   });
-  viewer.show();
-  viewer.receiveFrame(bytes, 1);
+  if (split) {
+    // Start with the same unbound, input-transparent surface as an
+    // approaching Mac window. Bind only after the compositor mapped it.
+    metadata.insert("splitDrag", true);
+    QTimer::singleShot(250, &viewer, [&] {
+      if (!viewer.isVisible() || !viewer.windowHandle() || !viewer.windowHandle()->isExposed() ||
+          !viewer.windowFlags().testFlag(Qt::WindowTransparentForInput) || !viewer.bindDragSurface(1, 1, metadata)) {
+        report({{"error", "Did not bind the mapped blank drag surface"}});
+        app.exit(1);
+        return;
+      }
+      viewer.setDragSlice(0, QPointF(0.5, 11.0 / logical.height()), false);
+      viewer.receiveFrame(bytes, 1);
+    });
+  } else {
+    viewer.show();
+    viewer.receiveFrame(bytes, 1);
+  }
   return app.exec();
 }

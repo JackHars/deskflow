@@ -631,6 +631,24 @@ void testBlankDragSurface()
           recording.events.back().session == 71 && recording.events.back().epoch == 2,
       "Before placement the first decoded frame must remain covered and name only the new owner"
   );
+  check(
+      surface->windowHandle() && !surface->windowHandle()->flags().testFlag(Qt::WindowTransparentForInput) &&
+          !surface->windowFlags().testFlag(Qt::WindowTransparentForInput) &&
+          surface->windowFlags().testFlag(Qt::WindowDoesNotAcceptFocus) && surface->focusPolicy() == Qt::NoFocus &&
+          surface->testAttribute(Qt::WA_ShowWithoutActivating),
+      "The bound preview must match a normal drag surface before the pointer enters it"
+  );
+  focus(*surface, true);
+  key(*surface, QEvent::KeyPress, Qt::Key_A, "a");
+  key(*surface, QEvent::KeyRelease, Qt::Key_A, "a");
+  for (const auto &point : {QPointF(16, 16), QPointF(200, 12), QPointF(200, 150)}) {
+    mouse(*surface, QEvent::MouseButtonPress, macClientPoint(*surface, point));
+    mouse(*surface, QEvent::MouseButtonRelease, macClientPoint(*surface, point), Qt::LeftButton, Qt::NoButton);
+  }
+  check(
+      recording.count(MessageType::Input) == 0 && surface->provisionalWindowDrag() && surface->isVisible(),
+      "A bound preview must reject the Mac controls, title bar, content and keyboard until commit"
+  );
   surface->committed();
   check(
       !surface->windowFlags().testFlag(Qt::WindowTransparentForInput) &&

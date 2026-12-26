@@ -619,6 +619,15 @@ bool Viewer::bindDragSurface(std::uint64_t session, std::uint64_t epoch, const Q
   if (!handle || internalWinId() != handle || !isVisible() || !canSliceDrag() || !provisionalWindowDrag() || m_failed ||
       m_returned || m_framePaintSerial || m_waylandAssociation)
     return false;
+  // Match a freshly created preview before its first placement. Mutter
+  // can keep targeting the window underneath if the pointer is already
+  // inside when an empty input region becomes a normal one at commit.
+  // Keep the unbound surface transparent. Here the real owner is known,
+  // but focus, frame actions and forwarding still require commit.
+  const QPointer<Viewer> alive(this);
+  setLiveDragFlags(windowFlags() & ~Qt::WindowTransparentForInput);
+  if (!alive || internalWinId() != handle || !isVisible() || !provisionalWindowDrag() || m_failed || m_returned)
+    return false;
   setDragSlice(1, {}, false);
   return true;
 }
@@ -1088,6 +1097,16 @@ void Viewer::receiveFrame(const QByteArray &accessUnit, std::uint64_t geometry)
   );
 }
 
+void Viewer::setLiveDragFlags(Qt::WindowFlags flags)
+{
+  // QWidget::setWindowFlag reparents/hides a mapped top-level. On
+  // Wayland that would replace the exact placed surface and recenter
+  // the window. Keep the live QWindow and QWidget flags in sync.
+  overrideWindowFlags(flags);
+  if (auto *native = windowHandle())
+    native->setFlags(flags);
+}
+
 void Viewer::committed()
 {
   if (!m_connected || m_failed || m_returned)
@@ -1113,14 +1132,7 @@ void Viewer::committed()
     m_previewFrame.reset();
     const QPointer<Viewer> alive(this);
     setAttribute(Qt::WA_ShowWithoutActivating, false);
-    // QWidget::setWindowFlag reparents/hides an existing top-level window.
-    // On Wayland that destroys the exact placed surface and GNOME recenters
-    // its replacement. Change this hint on the live QWindow, and mirror it in
-    // QWidget so a later legitimate recreation cannot restore no-focus.
-    const auto flags = windowFlags() & ~(Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput);
-    overrideWindowFlags(flags);
-    if (auto *native = windowHandle())
-      native->setFlags(flags);
+    setLiveDragFlags(windowFlags() & ~(Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput));
     if (!alive)
       return;
     setFocusPolicy(Qt::StrongFocus);
