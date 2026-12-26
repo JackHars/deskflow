@@ -4,6 +4,110 @@ SPDX-License-Identifier: MIT
 -->
 # Seamless Windows: cloud results and local verification
 
+## Wired sharing before connecting hardware — 2026-12-26 UTC
+
+Runtime `8c6e9efa34fbbaa036b88d048b126ca085eeffd3` was built on an Intel
+Mac and the Ubuntu computer. The repository includes instructions to run
+[the synthetic workloads](deploy/windowshare/media-load.md#wired-video-checks-without-a-cable).
+The installed experimental pair remained on `f4111612a`. Both local
+route checks rejected the disconnected ports. Regular Deskflow stayed
+connected. No physical cable, new live capture, pointer movement on the
+user's desktops or changes to network settings were involved.
+
+### Transport and recovery
+
+- The profile suite passed 50 checks on Ubuntu. The Mac passed 49 and
+  skipped one Linux-only case. Tests cover interface choice, invalid
+  addresses, gateway and Wi-Fi rejection, saved configuration integrity,
+  both TLS pins and a simulated loss of the route during a session.
+- In a network-isolated Ubuntu container, two real Core instances used
+  separate loopback addresses and private Xvfb. The kernel connection
+  table confirmed the selected source and destination. Both logs
+  confirmed their peer fingerprints and both processes stopped cleanly.
+- Media tests exercised a bound TLS connection and refused unusable
+  source addresses. The production Bridge sent an 800×600 H.264 frame
+  from a synthetic host to a 400×300-point frameless viewer. The
+  receiver reported the painted dimensions and separate timing fields.
+- The 34 standalone Ubuntu checks and 35 integrated checks passed.
+  Five additional address and undefined-behavior sanitizer tests passed,
+  followed by a 4K workload at 15 fps and a private ultrawide drag.
+- On macOS the 32 selected tests and the separate Core argument test
+  passed. One earlier run of the SecureTransport bridge suite hit CTest's
+  60-second limit. The full executable completed directly in 71 seconds.
+  The combined test now has a 120-second limit. All per-scenario and
+  application deadlines are unchanged. Seven selected tests also passed
+  in a second build with the macOS 26.1 SDK and the legacy AGL linker
+  stub from the 15.5 SDK for Qt 6.8.3.
+
+### Synthetic video results
+
+These are separate measurements of the encoder and viewer. They cannot
+be combined into a cable latency or an end-to-end frame rate.
+
+| Mac VideoToolbox input | Completed in five seconds of scheduled submissions |
+| --- | --- |
+| 1120×668 | 300 of 300 |
+| 1920×1080 | 300 of 300 |
+| 2560×1600 | 300 of 300 |
+| 3840×1598 | 294 of 300 |
+| 3840×2160 | 287 of 300 |
+
+These figures are from one run of `windowshare-encoder-tests --measure`
+using precomputed moving bars. A separate UHD run completed 257 of 300.
+The wired preset selected low-latency hardware encoding on this Mac.
+The sample round trips checked forced keyframes and reference pixels,
+including a 2160×3840 portrait frame.
+
+Ubuntu repeated independent keyframes through the production TLS,
+decoder and offscreen Qt paint paths for 35 seconds each. All runs
+below had zero decoder overflows. The detailed test used a generated
+134,478-byte IDR, about 64.5 Mbit/s of payload at 60 frames per second.
+
+| Source and logical window | Qt scale | Paints/s | Missed offer slots | Receive to paint p95 upper bound |
+| --- | --- | ---: | ---: | ---: |
+| Mac UHD sample, 1920×1080 | 1 | 59.95 | 0 | 32 ms |
+| Mac UHD sample, 1920×1080 | 4/3 | 59.94 | 1 | 32 ms |
+| Detailed UHD, 1920×1080 | 1 | 59.94 | 0 | 64 ms |
+| Detailed UHD, 1920×1080 | 4/3 | 59.89 | 0 | 64 ms |
+| Mac 3840×1598, 2517×1048 | 1 | 59.97 | 0 | 32 ms |
+| Mac 3840×1598, 2517×1048 | 4/3 | 59.66 | 10 | 64 ms |
+
+The final 90-second ultrawide run at 4/3 averaged 59.92 paints/s with
+five missed offer slots and no overflows. Of 5,395 decoded images, 5,393
+reused conversion storage. No image was replaced before paint.
+
+Two simultaneous 1920×1080 streams at 4/3 scaling each averaged
+59.95 paints/s for 20 seconds. The mixed workload injected a decoder
+burst and hid the second viewer for part of the run. The first recovered
+from one intentional overflow and the second resumed after becoming
+visible. Neither had a decode error.
+
+### Wayland placement
+
+The isolated GNOME 50 tests found a mismatch between Qt and compositor
+coordinates and a race before the first buffer was mapped. The viewer
+now reads the native work areas and waits for a Wayland frame callback.
+After those changes, four repetitions at each of three Qt scales passed
+for both regular and ultrawide Mac fixtures, 24 drops in all. The normal
+Ubuntu-decorated control case passed too. Each drop retained the same
+native surface, position and frame through the first committed paint.
+The large fixture uses the production initial sizing limit. Forcing the
+window to full size before placement had triggered GNOME auto-maximize.
+At 4/3 scaling the post-drop maximize request measured 2580×1056 points
+on a 3440×1408-pixel native work area. The test varies Qt scaling on a
+virtual monitor. Physical fractional scaling still needs verification.
+
+### Packages and next check
+
+The staged Ubuntu archive has SHA-256
+`a35bbd29ab8a041b5c08ec71259dc66f2093d775c4c443a682bbd34a93af4241`.
+The extracted viewer, Core and session resources matched the build.
+The packaged commands exposed the wired options, and the extracted Core
+passed the private two-way TLS test. A temporary Mac package passed
+dependency, ad-hoc signature and ZIP checks, then was removed.
+No Apple development identity was used for this audit. See the
+[physical cable sequence](CHATGPT_HANDOFF.md#next-physical-test-for-wired-sharing--2026-12-26-utc).
+
 ## Single Mac title bar on Ubuntu — 2026-12-26 UTC
 
 Both local packages are from `f4111612a`. The pair ran macOS 26.1 and

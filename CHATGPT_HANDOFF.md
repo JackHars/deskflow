@@ -4,6 +4,35 @@ SPDX-License-Identifier: MIT
 -->
 # Deskflow Seamless Windows: cloud implementation handoff
 
+## Next physical test for wired sharing — 2026-12-26 UTC
+
+Runtime `8c6e9efa3` includes wired routing, HiDPI capture, native Wayland
+frame readiness and the related tests. See [verification](TESTING.md)
+and [cable setup](deploy/windowshare/seamless-profile.md#direct-cable-over-usb-c-or-ethernet).
+No physical cable was available. Keep the operating Wi-Fi pair and its
+saved setup intact. The current Ubuntu computer has USB host ports and
+onboard Ethernet. Its practical direct link is an Ethernet cable to the
+Mac's USB Ethernet adapter. A Thunderbolt cable requires a compatible
+network controller on both computers.
+
+1. Check the cable addresses on each computer while regular Deskflow
+   remains available. The route check sends no application data. It
+   cannot prove that the peer is present or authenticated.
+2. Prepare matching packages from this revision, including the owned
+   holding-display helper, and use the existing paired identities.
+   The temporary ad-hoc Mac packaging audit grants no desktop access.
+   Keep signing local and respect the scope of the approved test.
+3. In a supervised session, check both established connections against
+   the selected addresses. Start with standard video, then repeat with
+   Retina enabled. Check the 2× mode readback, encoded and painted
+   dimensions, hardware selection and
+   [timing fields](deploy/windowshare/seamless-profile.md#checking-live-video-quality).
+   Compare first preview delay and steady motion separately.
+4. Use a disposable source for top-edge placement, the three Mac controls,
+   maximum size, return and cable loss. Verify the original size, position,
+   empty recovery journal, removed holding display and reconnected regular
+   pair. Keep the hands-on test separate from automated testing.
+
 ## Mac window controls on Ubuntu — 2026-12-26 UTC
 
 Both installed experimental packages use `f4111612a`. Start

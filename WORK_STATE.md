@@ -1,5 +1,24 @@
 # Seamless Windows work state
 
+## Wired sharing and Retina capture — 2026-12-26 UTC
+
+The wired runtime is `8c6e9efa3`. The installed experimental pair remains
+on the Wi-Fi build `f4111612a`. No cable was attached. Local diagnostics
+detected the missing routes without stopping ordinary Deskflow or changing
+network settings. A matching Ubuntu package is staged. The Mac build needs
+local signing for the next physical test.
+
+Start with [direct cable setup](deploy/windowshare/seamless-profile.md#direct-cable-over-usb-c-or-ethernet)
+and [the test record](TESTING.md). Use the Mac's USB Ethernet adapter and
+the Ubuntu LAN port on the current machines. A plain USB-C cable cannot
+create a network between two USB host ports. Thunderbolt networking needs
+compatible hardware at both ends.
+
+Compare standard and Retina video with the same disposable source after
+the cable is connected. Verify recovery on disconnect. The new GNOME
+drag checks used an isolated compositor. The real 2× holding display,
+physical cable, human drag and input-to-display timing are still pending.
+
 ## Mac controls on the Ubuntu viewer — 2026-12-26 UTC
 
 Both local packages use runtime `f4111612a`. The experimental viewer
