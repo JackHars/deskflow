@@ -6,6 +6,7 @@
 #include "CaptureRate.h"
 #include "HoldingDisplay.h"
 #include "LifecycleDiagnostics.h"
+#include "MacWindowFrame.h"
 #include "NativeAssociatedWindow.h"
 #include "NativeAttributeBatch_mac.h"
 #include "NativeCaptureTiming.h"
@@ -1708,6 +1709,8 @@ struct NativeHost::Impl
     mutable std::shared_ptr<const SurfaceReferences> surfaceReferences;
     NativeAssociatedReturn associatedReturn;
     std::optional<WindowFamily> family;
+    std::optional<MacWindowFrame> macFrame;
+    QByteArray buttonPixels;
     std::shared_ptr<AttachedSurface> pendingChild;
     std::shared_ptr<NativeSourceTransaction> sourceTransaction = std::make_shared<NativeSourceTransaction>();
     std::shared_ptr<WindowDragTransaction> windowDrag;
@@ -3306,6 +3309,122 @@ struct NativeHost::Impl
       callback(*binding, reason);
     }
   }
+  static std::optional<MacWindowFrame> windowFrame(AXUIElementRef window, Rect source)
+  {
+    // Ask the exact window, not the frontmost app. A custom title bar with
+    // no standard controls must never acquire synthetic close targets.
+    const auto attrs = readNativeAttributes(
+        window,
+        std::array<CFStringRef, 6>{
+            kAXCloseButtonAttribute, kAXMinimizeButtonAttribute, kAXZoomButtonAttribute, kAXTitleUIElementAttribute,
+            CFSTR("AXToolbar"), kAXSubroleAttribute
+        }
+    );
+    if (!attrs.get(5) || !CFEqual(attrs.get(5), kAXStandardWindowSubrole))
+      return {};
+    MacWindowFrame result;
+    const auto relative = [source](Rect r) {
+      return QRect(qRound(r.x - source.x), qRound(r.y - source.y), qRound(r.width), qRound(r.height));
+    };
+    for (int i = 0; i < MacWindowFrame::Count; ++i) {
+      auto button = element(attrs.get(i));
+      if (!button)
+        return {};
+      auto box = bounds(button);
+      if (!box)
+        return {};
+      result.controls[i] = relative(*box);
+      CF<CFTypeRef> enabled(attribute(button, kAXEnabledAttribute));
+      if (enabled && CFEqual(enabled.get(), kCFBooleanTrue))
+        result.enabled |= 1 << i;
+    }
+    if (attrs.get(4) || result.height() > 36) {
+      const auto label = element(attrs.get(3));
+      const auto box = label ? bounds(label) : std::nullopt;
+      if (!box)
+        return {};
+      result.title = relative(*box);
+    }
+    if (@available(macOS 26.0, *))
+      result.radius = 16;
+    else
+      result.radius = 10;
+    return result.valid({source.width, source.height}) ? std::optional(result) : std::nullopt;
+  }
+
+  // A live single-window share may show AppKit's sharing pill over the
+  // buttons. Retain only the real toolbar controls from this window's
+  // initial appearance. Mac system UI and the live stream remain unchanged.
+  static QByteArray buttonImage(CGImageRef image, QRect strip, QSizeF source)
+  {
+    if (!image || !source.isValid() || source.isEmpty())
+      return {};
+    const double sx = CGImageGetWidth(image) / source.width(), sy = CGImageGetHeight(image) / source.height();
+    if (sx < 0.5 || sy < 0.5 || sx > 3 || sy > 3 || std::abs(sx - sy) > .03)
+      return {};
+    CF<CGImageRef> region(CGImageCreateWithImageInRect(
+        image, CGRectMake(strip.x() * sx, strip.y() * sy, strip.width() * sx, strip.height() * sy)
+    ));
+    if (!region)
+      return {};
+    const int width = strip.width() * 2, height = strip.height() * 2;
+    QByteArray bytes(width * height * 4, 0);
+    CF<CGColorSpaceRef> space(CGColorSpaceCreateWithName(kCGColorSpaceSRGB));
+    CF<CGContextRef> context(CGBitmapContextCreate(
+        bytes.data(), width, height, 8, width * 4, space.get(),
+        CGBitmapInfo(kCGImageAlphaPremultipliedLast) | CGBitmapInfo(kCGBitmapByteOrder32Big)
+    ));
+    if (!context)
+      return {};
+    CGContextDrawImage(context.get(), CGRectMake(0, 0, width, height), region.get());
+    return bytes;
+  }
+
+  void snapshotButtons(const Entry &e, NativeHostLifecycle::Admission admitted)
+  {
+    if (!e.macFrame || e.family || !e.shareable || !lifecycle->current(admitted))
+      return;
+    if (@available(macOS 14.2, *)) {
+      const auto capture = e.capture;
+      const auto strip = e.macFrame->strip();
+      const auto size = QSizeF(e.session.source.width, e.session.source.height);
+      const auto id = e.session.id, epoch = e.session.epoch, geometry = e.session.geometry;
+      auto filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:e.shareable];
+      auto config = [SCStreamConfiguration new];
+      config.width = e.pixelWidth;
+      config.height = e.pixelHeight;
+      config.showsCursor = NO;
+      config.ignoreShadowsSingleWindow = YES;
+      config.ignoreGlobalClipSingleWindow = YES;
+      config.includeChildWindows = NO;
+      config.pixelFormat = kCVPixelFormatType_32BGRA;
+      [SCScreenshotManager captureImageWithFilter:filter
+                                    configuration:config
+                                completionHandler:^(CGImageRef image, NSError *error) {
+                                  if (error || !image || capture->stopped)
+                                    return;
+                                  auto data = buttonImage(image, strip, size);
+                                  if (data.isEmpty())
+                                    return;
+                                  std::lock_guard lock(capture->mutex);
+                                  if (!capture->receiver || capture->stopped)
+                                    return;
+                                  QMetaObject::invokeMethod(
+                                      capture->receiver,
+                                      [this, capture, id, epoch, geometry, admitted, data = std::move(data)] {
+                                        auto *current = entry(id, epoch);
+                                        if (!current || current->capture != capture || capture->stopped ||
+                                            !lifecycle->current(admitted) || current->session.geometry != geometry ||
+                                            !current->macFrame || current->session.phase != Phase::Preparing)
+                                          return;
+                                        current->buttonPixels = data;
+                                        opened(*current);
+                                      },
+                                      Qt::QueuedConnection
+                                  );
+                                }];
+    }
+  }
   QJsonObject metadata(const Entry &e) const
   {
     const auto root = familyRoot({e.session.id, e.session.epoch});
@@ -3329,6 +3448,11 @@ struct NativeHost::Impl
     };
     if (e.family)
       result.insert("family", windowFamilyJson(*e.family));
+    if (e.macFrame && e.macFrame->valid(QSizeF(e.session.source.width, e.session.source.height))) {
+      result.insert("macFrame", e.macFrame->json());
+      if (!e.buttonPixels.isEmpty())
+        result.insert("macButtons", QString::fromLatin1(e.buttonPixels.toBase64()));
+    }
     return result;
   }
   void opened(const Entry &e)
@@ -3840,6 +3964,9 @@ struct NativeHost::Impl
     e->session.original = *axFrame;
     e->session.journaled = true;
     e->session.prepare(1, *axFrame, *axFrame);
+    e->macFrame = windowFrame(e->window, *axFrame);
+    if (!alive || !lifecycle->current(admitted))
+      return;
     lifecycleDiagnostic(
         "Host", "source.identify", "completed", "Source identity and original frame retained",
         {{"windowId", qint64(id)}, {"sourcePid", qint64(e->identity.pid)}, {"originalFrame", diagnosticRect(*axFrame)}}
@@ -3955,6 +4082,7 @@ struct NativeHost::Impl
     auto *stillOpen = entry(session, epoch);
     if (!stillOpen)
       return;
+    snapshotButtons(*stillOpen, admitted);
     if (!stillOpen->windowDrag)
       return startStream(stillOpen->stream, capture);
     // SCStream construction can block longer than the drag heartbeat. Keep
@@ -4729,6 +4857,56 @@ struct NativeHost::Impl
     }
     return true;
   }
+  void pressClose(Owner owner, std::uint64_t geometry, std::uint64_t revision, NativeHostLifecycle::Admission admitted)
+  {
+    // Only a deliberate red-button release asks AppKit to close a document.
+    // The viewer's own Close, disconnect and cancellation still restore it.
+    const QPointer<NativeHost> alive(q);
+    const auto current = [&]() -> Entry * {
+      if (!alive || !lifecycle->current(admitted) || callbackDepth || keyboardAdmission.blocksPointers() ||
+          ledger.size() || !focus.permits(owner, revision) || focusOwner != owner)
+        return nullptr;
+      auto *item = entry(owner.session, owner.epoch);
+      return item && !item->family && !familyBlocked(*item) && item->visible && item->macFrame &&
+                     (item->macFrame->enabled & (1 << MacWindowFrame::Close)) &&
+                     item->session.acceptsInput(owner.epoch, geometry) && item->capture && !item->capture->stopped &&
+                     !item->capture->failurePending
+                 ? item
+                 : nullptr;
+    };
+    const auto *e = current();
+    if (!e)
+      return;
+    const auto expected = e->identity;
+    const auto frame = e->session.source;
+    CF<AXUIElementRef> window(static_cast<AXUIElementRef>(CFRetain(e->window)));
+    CF<CFTypeRef> candidate(attribute(window.get(), kAXCloseButtonAttribute));
+    const auto button = element(candidate.get());
+    if (!button)
+      return;
+    const auto attributes = readNativeAttributes(
+        button,
+        std::array<CFStringRef, 4>{kAXRoleAttribute, kAXSubroleAttribute, kAXEnabledAttribute, kAXWindowAttribute}
+    );
+    CGWindowID id = 0;
+    if (!attributes.get(0) || !CFEqual(attributes.get(0), kAXButtonRole) || !attributes.get(1) ||
+        !CFEqual(attributes.get(1), kAXCloseButtonSubrole) || attributes.get(2) != kCFBooleanTrue ||
+        !attributes.get(3) || !CFEqual(attributes.get(3), window.get()) || axWindowId(button, id) != kAXErrorSuccess ||
+        id != expected.id)
+      return;
+    const auto actual = bounds(window.get());
+    const auto native = identity(expected.id);
+    const auto app = NSWorkspace.sharedWorkspace.frontmostApplication;
+    e = current();
+    if (!e || !actual || !native || !app || app.processIdentifier != expected.pid || native->pid != expected.pid ||
+        native->launch != expected.launch || !sameGeometry(native->frame, frame) || !sameGeometry(*actual, frame) ||
+        !CFEqual(e->window, window.get()) || !focusMatches(*e) || !current())
+      return;
+    const auto status = AXUIElementPerformAction(button, kAXPressAction);
+    windowDragDiagnostic(
+        "window.close", status == kAXErrorSuccess ? "pressed" : "failed", "Requested close on the exact AppKit window"
+    );
+  }
   void input(std::uint64_t session, std::uint64_t epoch, const QJsonObject &event)
   {
     const SlowOperationDiagnostic timing("Host", "native.input");
@@ -4849,6 +5027,11 @@ struct NativeHost::Impl
     const bool permitted = revision && focus.permits(owner, *revision);
     if (!permitted)
       return;
+    if (kind == "window-close") {
+      if (event.size() == 3)
+        pressClose(owner, *geometry, *revision, admitted);
+      return;
+    }
     const auto modifiers = flags(integer(event["modifiers"], UINT32_MAX).value_or(0));
     if (kind == "key") {
       if (keyboardAdmission.blocksKeys() || !code || !event["down"].isBool() || !down)

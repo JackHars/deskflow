@@ -8,6 +8,7 @@
 #include "Core.h"
 #include "GnomeViewportProtocol.h"
 #include "KeyboardRoute.h"
+#include "MacWindowFrame.h"
 #include "MediaMetrics.h"
 #include "WaylandViewport.h"
 #include "WindowFamily.h"
@@ -159,6 +160,7 @@ public:
   std::optional<MediaMetrics> mediaMetrics() const;
   QRectF videoRect() const;
   std::optional<QPointF> mapToSource(QPointF position, bool clampDrag = false) const;
+  bool localWindowFrameAt(QPointF source) const;
   bool firstFramePainted() const
   {
     return m_readySent;
@@ -189,6 +191,17 @@ protected:
   void closeEvent(QCloseEvent *event) override;
 
 private:
+  void applyWindowFrame(const QJsonObject &metadata, QSizeF source, bool firstMetadata);
+  void paintWindowFrame(QPainter &painter);
+  void updateFrameHover(std::optional<QPointF> point);
+  void pressWindowFrame(QMouseEvent *event, int clickCount, QPointF source);
+  void releaseWindowFrame(QMouseEvent *event);
+  void toggleZoom();
+  int frameButtonAt(QPointF source) const;
+  Qt::Edges frameEdges(QPointF source) const;
+  std::optional<MacWindowFrame> m_macFrame;
+  QImage m_macButtons;
+  int m_hoverButton = -1, m_pressedButton = -1;
   bool familyInputAvailable() const;
   Viewer *familyParent() const;
   void placeInFamily();

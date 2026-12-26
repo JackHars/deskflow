@@ -12,6 +12,7 @@
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QMoveEvent>
+#include <QPainter>
 #include <QTextStream>
 #include <QWheelEvent>
 #include <QWindow>
@@ -545,6 +546,149 @@ void testProvisionalWindowDrag()
     check(rejected.errors.size() == 1, "Preview cannot change, erase or misencode its drag identity");
   }
 }
+QJsonObject macMetadata(int enabled = 7)
+{
+  auto description = metadata(1, 400, 300);
+  const MacWindowFrame frame{{QRect(8, 8, 16, 16), QRect(31, 8, 16, 16), QRect(54, 8, 16, 16)}, enabled, 16, {}};
+  description.insert("macFrame", frame.json());
+  QImage pixels(frame.strip().size() * 2, QImage::Format_RGBA8888_Premultiplied);
+  pixels.fill(Qt::white);
+  QPainter paint(&pixels);
+  paint.scale(2, 2);
+  paint.translate(-frame.strip().topLeft());
+  const std::array<QColor, 3> colors{Qt::red, Qt::yellow, Qt::green};
+  for (int i = 0; i < MacWindowFrame::Count; ++i) {
+    paint.setBrush(colors[i]);
+    paint.drawEllipse(frame.controls[i]);
+  }
+  paint.end();
+  description.insert(
+      "macButtons",
+      QString::fromLatin1(
+          QByteArray::fromRawData(reinterpret_cast<const char *>(pixels.constBits()), pixels.sizeInBytes()).toBase64()
+      )
+  );
+  return description;
+}
+
+void testMacWindowFrame()
+{
+  Recording recording;
+  auto initial = macMetadata();
+  initial.remove("macButtons");
+  Viewer viewer(1, 2, initial);
+  recording.attach(viewer);
+  check(
+      viewer.windowFlags().testFlag(Qt::FramelessWindowHint) && viewer.testAttribute(Qt::WA_TranslucentBackground),
+      "A Mac title bar acquired a second window manager decoration"
+  );
+  check(
+      viewer.localWindowFrameAt({16, 16}) && viewer.localWindowFrameAt({218, 15}) &&
+          viewer.localWindowFrameAt({398, 158}) && !viewer.localWindowFrameAt({200, 50}),
+      "Title bar, edge or application hit testing is incorrect"
+  );
+  makeReady(viewer, recording);
+  makeFocused(viewer, recording);
+  const auto press = [&](QPointF p) { mouse(viewer, QEvent::MouseButtonPress, p); };
+  const auto release = [&](QPointF p) { mouse(viewer, QEvent::MouseButtonRelease, p, Qt::LeftButton, Qt::NoButton); };
+  const QPointF red(16, 16), yellow(39, 16), green(62, 16), content(180, 120);
+  press(red);
+  release(red);
+  auto invalid = macMetadata();
+  invalid["macButtons"] = "AQID";
+  viewer.applyMetadata(invalid);
+  press(red);
+  release(red);
+  viewer.applyMetadata(macMetadata());
+  const auto shot = viewer.grab().toImage();
+  const auto pixel = [&](QPointF p) { return shot.pixelColor((p * shot.devicePixelRatio()).toPoint()); };
+  check(
+      pixel({0, 0}).alpha() == 0 && pixel(red) == QColor(Qt::red) && pixel(yellow) == QColor(Qt::yellow) &&
+          pixel(green) == QColor(Qt::green),
+      "Native button image or transparent Mac corners lost"
+  );
+  press(red);
+  release(content);
+  press(red);
+  viewer.applyMetadata(macMetadata(6));
+  release(red);
+  press(red);
+  release(red);
+  viewer.applyMetadata(macMetadata());
+  press(red);
+  focus(viewer, false);
+  focus(viewer, true);
+  viewer.focusAcknowledged(8, recording.focusRequest());
+  release(red);
+  check(
+      !recording.count(MessageType::Input, "window-close") && !recording.count(MessageType::Input, "button"),
+      "A disabled, invisible, stale, or cancelled control sent input"
+  );
+  press(content);
+  release(red);
+  check(
+      recording.count(MessageType::Input, "button") == 2 && !recording.count(MessageType::Input, "window-close"),
+      "A content drag ending over close lost its release or closed the document"
+  );
+  press(red);
+  release(red);
+  check(
+      recording.count(MessageType::Input, "window-close") == 1 && recording.count(MessageType::Input, "button") == 2 &&
+          recording.last(MessageType::Input, "window-close").object.value("focusRevision").toInt() == 8,
+      "A released red button did not address exactly one focused Mac window"
+  );
+  const InputPreparationBinding preparation{100, 6, {71, 83, 1}};
+  press(red);
+  check(
+      viewer.beginInputPreparation(preparation) && viewer.finishInputPreparation(preparation, {}),
+      "Could not exercise pointer gate over Mac controls"
+  );
+  release(red);
+  check(recording.count(MessageType::Input, "window-close") == 1, "Red click crossed an input preparation gate");
+
+  auto malformed = macMetadata();
+  auto frame = malformed["macFrame"].toObject();
+  frame.insert(
+      "buttons", QJsonArray{QJsonArray{10, 500, 16, 16}, QJsonArray{10, 500, 16, 16}, QJsonArray{11, 500, 16, 16}}
+  );
+  malformed.insert("macFrame", frame);
+  Viewer standard(3, 4, malformed);
+  check(
+      !standard.windowFlags().testFlag(Qt::FramelessWindowHint) && !standard.localWindowFrameAt(red),
+      "Invalid Mac control bounds acquired a window management target"
+  );
+  auto toolbar = macMetadata();
+  frame = toolbar["macFrame"].toObject();
+  frame.insert("title", QJsonArray{180, 8, 50, 16});
+  toolbar.insert("macFrame", frame);
+  Viewer unified(5, 6, toolbar);
+  check(
+      !unified.localWindowFrameAt({110, 16}) && unified.localWindowFrameAt({190, 16}),
+      "Unified toolbar buttons were treated as draggable empty space"
+  );
+}
+
+void testMacWindowState()
+{
+  for (bool minimize : {false, true}) {
+    Recording recording;
+    Viewer viewer(1, 2, macMetadata());
+    recording.attach(viewer);
+    makeReady(viewer, recording);
+    makeFocused(viewer, recording);
+    const QPointF position(minimize ? 39 : 62, 16);
+    mouse(viewer, QEvent::MouseButtonPress, position);
+    mouse(viewer, QEvent::MouseButtonRelease, position, Qt::LeftButton, Qt::NoButton);
+    check(
+        minimize ? viewer.isMinimized() : viewer.isMaximized(), "Mac window control did not change local window state"
+    );
+    check(
+        !recording.count(MessageType::Input, "button") && !recording.count(MessageType::Input, "window-close"),
+        "A local state change clicked the Mac window"
+    );
+  }
+}
+
 void testMappingAndReadiness()
 {
   Recording recording;
@@ -1695,6 +1839,8 @@ int main(int argc, char **argv)
     testFocusedClipboardLifetime();
     testMappingAndReadiness();
     testProvisionalWindowDrag();
+    testMacWindowFrame();
+    testMacWindowState();
     testViewportLifecycle();
     testFocusQueueAndOwnership();
     testModifierRelease();

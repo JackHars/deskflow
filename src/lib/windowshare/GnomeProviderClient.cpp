@@ -1841,9 +1841,18 @@ struct GnomeProviderClient::Impl
             outcome = InputPreparationOutcome::NoTarget;
           throw std::runtime_error(native.reason);
         }
-        preparationCall(
-            *prep, GnomeViewportOperation::PreparationMap, deadline, native.native.localX, native.native.localY
-        );
+        try {
+          preparationCall(
+              *prep, GnomeViewportOperation::PreparationMap, deadline, native.native.localX, native.native.localY
+          );
+        } catch (const std::runtime_error &failure) {
+          // A verified viewer frame is local compositor UI. Finish both
+          // preparation gates before allowing normal Ubuntu delivery. A
+          // failed/stale map, or a later remap, must still fail closed.
+          if (std::string_view(failure.what()) == "preparation-viewer-frame")
+            outcome = InputPreparationOutcome::NoTarget;
+          throw;
+        }
         const auto before = nativePreparation(*prep, "QueryInputPreparation", deadline);
         if (!before.available || before.native.revision != native.native.revision ||
             before.native.localX != native.native.localX || before.native.localY != native.native.localY)

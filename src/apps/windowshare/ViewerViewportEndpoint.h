@@ -62,7 +62,8 @@ public:
   std::function<void(const GnomeWindowDragEvent &)> onWindowDrag;
   std::function<std::optional<GnomePreparationInventory>(const InputPreparationBinding &)> onPreparationInventory;
   std::function<bool(const InputPreparationBinding &, const GnomePreparationTarget &)> onPreparationCheck;
-  std::function<std::optional<QPointF>(const InputPreparationBinding &, const GnomePreparationTarget &, QPointF)>
+  std::function<
+      std::optional<QPointF>(const InputPreparationBinding &, const GnomePreparationTarget &, QPointF, bool &)>
       onPreparationMap;
   std::function<
       bool(const InputPreparationBinding &, const GnomePreparationTarget &, QDeadlineTimer, std::function<void(bool)>)>

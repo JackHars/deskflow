@@ -454,6 +454,7 @@ struct Service
   unsigned stageRequests = 0;
   bool advertiseDrain = false, wrongDrainBinding = false, duplicateDrainField = false, unknownDrainMethod = false;
   bool advertisePreparation = false, wrongPreparationBinding = false, noPreparationTarget = false;
+  bool localViewerFrame = false, staleViewerMap = false;
   bool nativePrepared = false, nativeActivated = false, qtPreparationGate = false, qtPreparationConsumed = false;
   bool denyPreparationCleanup = false, delayPreparationFocus = false, invalidateFinalPreparation = false;
   bool activationRestackBeforeReply = false, invalidateAfterActivation = false;
@@ -731,8 +732,13 @@ struct Service
               "Preparation private call lost its exact gate/paint"
           );
           if (request.operation == GnomeViewportOperation::PreparationMap) {
-            reply.x = request.x * .8;
-            reply.y = request.y * .8;
+            if (localViewerFrame || staleViewerMap) {
+              reply.ok = false;
+              reply.reason = localViewerFrame ? "preparation-viewer-frame" : "preparation-map-unavailable";
+            } else {
+              reply.x = request.x * .8;
+              reply.y = request.y * .8;
+            }
           } else if (request.operation == GnomeViewportOperation::PreparationDrain) {
             check(preparationDrains == 1, "Qt preparation drain preceded native prefix drain");
             ++preparationQtDrains;
@@ -2201,7 +2207,7 @@ void exactWindowAssociation(const PrivateBus &bus)
 }
 void inputPreparationFocusPromotionAndCleanup(const PrivateBus &bus)
 {
-  for (unsigned mode = 0; mode < 9; ++mode) {
+  for (unsigned mode = 0; mode < 11; ++mode) {
     Service service(bus);
     service.advertiseDrain = service.advertisePreparation = true;
     service.orderingContract = "sha256:" + std::string(64, 'a');
@@ -2213,6 +2219,8 @@ void inputPreparationFocusPromotionAndCleanup(const PrivateBus &bus)
     service.invalidateFinalPreparation = mode == 6;
     service.activationRestackBeforeReply = mode == 7;
     service.invalidateAfterActivation = mode == 8;
+    service.localViewerFrame = mode == 9;
+    service.staleViewerMap = mode == 10;
     Configuration configuration;
     Wake wake;
     GnomeProviderClient client(configuration.load(), [&] { wake.changed(); });
@@ -2242,7 +2250,7 @@ void inputPreparationFocusPromotionAndCleanup(const PrivateBus &bus)
       continue;
     }
     std::optional<GnomeProviderClient::InputDrainSeal> seal;
-    if (mode == 1 || mode == 3 || mode == 6 || mode == 8) {
+    if (mode == 1 || mode == 3 || mode == 6 || mode == 8 || mode == 9 || mode == 10) {
       check(!prepared->focus && !prepared->error.empty(), "Refused/late preparation granted focus");
       if (mode == 6)
         check(
@@ -2255,7 +2263,12 @@ void inputPreparationFocusPromotionAndCleanup(const PrivateBus &bus)
             prepared->error == "GNOME preparation focus changed before publication" && service.qtPreparationGate,
             "A restack after completed activation silently renewed the prepared revision"
         );
-      if (mode == 1)
+      if (mode == 10)
+        check(
+            prepared->outcome != InputPreparationOutcome::NoTarget && !service.preparationActivations,
+            "An unavailable map was mistaken for the local title bar"
+        );
+      if (mode == 1 || mode == 9)
         check(
             prepared->outcome == InputPreparationOutcome::NoTarget && !service.preparationActivations,
             "No-target preparation activated or lost its explicit outcome"

@@ -615,6 +615,8 @@ void Viewer::applyMetadata(const QJsonObject &metadata)
     fail(QStringLiteral("Window drag identity changed during the preview"));
     return;
   }
+  if (!m_family)
+    applyWindowFrame(metadata, QSizeF(sourceWidth, sourceHeight), firstMetadata);
   if (firstMetadata && drag) {
     m_windowDrag = drag;
     // The original press still belongs to the source. Painting a provisional
@@ -1102,8 +1104,8 @@ bool Viewer::fencesInput(const QJsonObject &input) const
 {
   const auto kind = input.value(QStringLiteral("kind")).toString();
   return ((m_inputPreparation || m_keyboardBinding) && kind == QStringLiteral("key")) ||
-         (fencesPointer() &&
-          (kind == QStringLiteral("button") || kind == QStringLiteral("move") || kind == QStringLiteral("scroll")));
+         (fencesPointer() && (kind == QStringLiteral("button") || kind == QStringLiteral("move") ||
+                              kind == QStringLiteral("scroll") || kind == QStringLiteral("window-close")));
 }
 
 bool Viewer::sendKeyboardRoute(const KeyboardRouteControl &control)
@@ -1314,6 +1316,10 @@ std::optional<QPointF> Viewer::mapToSource(QPointF position, bool clampDrag) con
 bool Viewer::event(QEvent *event)
 {
   switch (event->type()) {
+  case QEvent::Leave:
+    if (m_macFrame)
+      updateFrameHover({});
+    break;
   case QEvent::Move:
   case QEvent::Resize:
   case QEvent::WinIdChange:
@@ -1416,10 +1422,19 @@ bool Viewer::event(QEvent *event)
 void Viewer::paintEvent(QPaintEvent *)
 {
   QPainter painter(this);
-  painter.fillRect(rect(), QColor(17, 20, 24));
+  if (m_macFrame) {
+    painter.setCompositionMode(QPainter::CompositionMode_Source);
+    painter.fillRect(rect(), Qt::transparent);
+    painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+  } else {
+    painter.fillRect(rect(), QColor(17, 20, 24));
+  }
   if (!m_image.isNull()) {
     painter.setRenderHint(QPainter::SmoothPixmapTransform);
-    painter.drawImage(videoRect(), m_image);
+    if (m_macFrame)
+      paintWindowFrame(painter);
+    else
+      painter.drawImage(videoRect(), m_image);
     const auto wayland = readWaylandViewport(windowHandle());
     if (wayland &&
         (!m_waylandAssociation || !currentWaylandAssociation(windowHandle(), *wayland, *m_waylandAssociation))) {
@@ -1592,7 +1607,7 @@ void Viewer::queueInput(QJsonObject input)
   if (m_requireFocusIntent) {
     const QString kind = input.value(QStringLiteral("kind")).toString();
     const bool deliberate =
-        kind == QStringLiteral("scroll") ||
+        kind == QStringLiteral("scroll") || kind == QStringLiteral("window-close") ||
         ((kind == QStringLiteral("key") || kind == QStringLiteral("button")) &&
          input.value(QStringLiteral("down")).toBool() && !input.value(QStringLiteral("repeat")).toBool());
     if (!deliberate)
@@ -1625,6 +1640,10 @@ void Viewer::queueInput(QJsonObject input)
 
 void Viewer::releaseInput(KeyboardRouteReason reason)
 {
+  if (m_macFrame) {
+    m_pressedButton = -1;
+    updateFrameHover({});
+  }
   invalidateViewport();
   const QPointer<Viewer> guard(this);
   const bool wasHandling = m_keyboardRouteHandling;
@@ -1781,6 +1800,12 @@ void Viewer::mouseButtonDown(QMouseEvent *event, int clickCount)
   const auto point = mapToSource(event->position());
   if (!point || !acceptsLocalInput() || m_heldButtons.contains(code))
     return;
+  if (m_pressedButton >= 0)
+    return;
+  if (m_heldButtons.isEmpty() && localWindowFrameAt(*point)) {
+    pressWindowFrame(event, clickCount, *point);
+    return;
+  }
   m_lastSource = *point;
   QJsonObject input{
       {"kind", "button"},
@@ -1801,6 +1826,10 @@ void Viewer::mouseReleaseEvent(QMouseEvent *event)
   const int code = buttonCode(event->button());
   if (code < 0 || m_suppressedButtons.remove(code))
     return;
+  if (m_pressedButton >= 0 && event->button() == Qt::LeftButton) {
+    releaseWindowFrame(event);
+    return;
+  }
   const auto held = m_heldButtons.find(code);
   if (held == m_heldButtons.end())
     return;
@@ -1827,6 +1856,11 @@ void Viewer::mouseMoveEvent(QMouseEvent *event)
   if (fencesPointer())
     return;
   const auto point = mapToSource(event->position(), !m_heldButtons.isEmpty());
+  if (m_macFrame && m_heldButtons.isEmpty()) {
+    updateFrameHover(point);
+    if (m_pressedButton >= 0 || (point && localWindowFrameAt(*point)))
+      return;
+  }
   if (!point || !acceptsLocalInput())
     return;
   m_lastSource = *point;
@@ -1841,7 +1875,7 @@ void Viewer::wheelEvent(QWheelEvent *event)
   if (fencesPointer())
     return;
   const auto point = mapToSource(event->position());
-  if (!point || !acceptsLocalInput())
+  if (!point || !acceptsLocalInput() || m_pressedButton >= 0 || localWindowFrameAt(*point))
     return;
   m_lastSource = *point;
   const QPointF delta = event->pixelDelta().isNull() ? QPointF(event->angleDelta()) / 3 : QPointF(event->pixelDelta());

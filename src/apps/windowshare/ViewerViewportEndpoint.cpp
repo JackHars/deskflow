@@ -687,13 +687,19 @@ void ViewerViewportEndpoint::handlePreparation(const GnomeViewportRequest &reque
   m_preparation->target = request.target;
   if (request.operation == GnomeViewportOperation::PreparationMap) {
     const auto callback = onPreparationMap;
-    const auto mapped =
-        callback ? callback(request.preparation, request.target, QPointF(request.x, request.y)) : std::nullopt;
+    bool viewerFrame = false;
+    const auto mapped = callback
+                            ? callback(request.preparation, request.target, QPointF(request.x, request.y), viewerFrame)
+                            : std::nullopt;
     if (!alive)
       return;
     if (!mapped || m_preparationOperationDeadline.hasExpired() || !currentPreparation(request.target)) {
       if (alive)
         replyPreparation(request, false, QStringLiteral("preparation-map-unavailable"));
+      return;
+    }
+    if (viewerFrame) {
+      replyPreparation(request, false, QStringLiteral("preparation-viewer-frame"));
       return;
     }
     GnomeViewportReply reply;

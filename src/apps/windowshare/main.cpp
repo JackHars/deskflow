@@ -798,12 +798,15 @@ public:
     endpoint.onPreparationCheck = preparationFence;
     endpoint.onPreparationMap = [alive, preparationFence](
                                     const InputPreparationBinding &binding, const GnomePreparationTarget &target,
-                                    QPointF point
+                                    QPointF point, bool &viewerFrame
                                 ) -> std::optional<QPointF> {
       if (!preparationFence(binding, target))
         return {};
       const auto mapped = alive->m_viewers.at(target.session).window->mapPreparationTarget(target, point);
-      return preparationFence(binding, target) ? mapped : std::nullopt;
+      if (!mapped || !preparationFence(binding, target))
+        return {};
+      viewerFrame = alive->m_viewers.at(target.session).window->localWindowFrameAt(*mapped);
+      return mapped;
     };
     endpoint.onPreparationDrain = [alive, ownedEndpoint, preparationFence](
                                       const InputPreparationBinding &binding, const GnomePreparationTarget &target,
