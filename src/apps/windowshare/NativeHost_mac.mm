@@ -434,13 +434,12 @@ static void colorInactiveWidget(QImage &sheet, int index, int side)
 // A shared NSWindow may show a sharing badge from its very first
 // ScreenCaptureKit frame. Ask AppKit to draw its standard controls without
 // creating a window, starting another capture or changing the Mac's UI.
-QByteArray renderWindowButtons(const MacWindowFrame &frame)
+static QByteArray renderWindowButtons(int side, int enabledMask)
 {
-  if (!NSThread.isMainThread)
+  if (!NSThread.isMainThread || side < 20 || side > 38)
     return {};
   @autoreleasepool {
-    const auto size = frame.imageSize();
-    const auto side = frame.buttonPixels();
+    const auto size = MacWindowFrame::imageSizeFor(side);
     QByteArray bytes(size.width() * size.height() * 4, 0);
     CF<CGColorSpaceRef> space(CGColorSpaceCreateWithName(kCGColorSpaceSRGB));
     CF<CGContextRef> context(CGBitmapContextCreate(
@@ -455,7 +454,7 @@ QByteArray renderWindowButtons(const MacWindowFrame &frame)
     constexpr auto style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable |
                            NSWindowStyleMaskResizable;
     for (int index = 0; index < MacWindowFrame::Count; ++index) {
-      const bool enabled = frame.enabled & (1 << index);
+      const bool enabled = enabledMask & (1 << index);
       for (int row = 0; row < 2; ++row) {
         NSButton *button = [NSWindow standardWindowButton:kinds[index] forStyleMask:style];
         if (!button)
@@ -492,10 +491,27 @@ QByteArray renderWindowButtons(const MacWindowFrame &frame)
         QImage::Format_RGBA8888_Premultiplied
     );
     for (int index = 0; index < MacWindowFrame::Count; ++index)
-      if (frame.enabled & (1 << index))
+      if (enabledMask & (1 << index))
         colorInactiveWidget(sheet, index, side);
     return bytes;
   }
+}
+
+// Cold AppKit drawing can take longer than the dwell that triggers native
+// tiling at the menu bar. Prepare just the common artwork, never AX geometry
+// or enabled state, before a title bar reaches the edge.
+static constexpr int standardButtonPixels = 32;
+static constexpr int allButtonsEnabled = (1 << MacWindowFrame::Count) - 1;
+void WindowButtonRenderer::prepare()
+{
+  if (m_standard.isEmpty())
+    m_standard = renderWindowButtons(standardButtonPixels, allButtonsEnabled);
+}
+QByteArray WindowButtonRenderer::render(const MacWindowFrame &frame) const
+{
+  if (frame.buttonPixels() == standardButtonPixels && frame.enabled == allButtonsEnabled && !m_standard.isEmpty())
+    return m_standard;
+  return renderWindowButtons(frame.buttonPixels(), frame.enabled);
 }
 
 CFTypeRef
@@ -1867,6 +1883,7 @@ struct NativeHost::Impl
   };
   NativeHost *q;
   QString journalPath;
+  WindowButtonRenderer windowButtons;
   std::map<std::uint64_t, std::unique_ptr<Entry>> entries;
   std::map<CGWindowID, SCWindow *> catalog;
   bool familiesEnabled = false;
@@ -3994,7 +4011,7 @@ struct NativeHost::Impl
     e->session.prepare(1, *axFrame, *axFrame);
     e->macFrame = windowFrame(e->window, *axFrame);
     if (e->macFrame) {
-      e->buttonPixels = renderWindowButtons(*e->macFrame);
+      e->buttonPixels = windowButtons.render(*e->macFrame);
       if (e->buttonPixels.isEmpty())
         e->macFrame.reset();
     }
@@ -5862,7 +5879,9 @@ void NativeHost::prepareWindowDragDisplay()
       [alive = QPointer<NativeHost>(this)](bool ready, QString reason) {
         if (!alive)
           return;
-        if (!ready)
+        if (ready)
+          alive->m_impl->windowButtons.prepare();
+        else
           alive->m_impl->keepDragDisplay = false;
         windowDragDiagnostic(
             "drag.display", ready ? "ready" : "failed",

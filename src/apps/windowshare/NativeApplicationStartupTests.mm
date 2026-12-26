@@ -21,9 +21,15 @@ void checkNativeButtons()
 {
   using namespace deskflow::windowshare;
   const auto windows = NSApp.windows.count;
+  native::WindowButtonRenderer renderer;
+  renderer.prepare();
   for (int enabled : {7, 1}) {
     const MacWindowFrame frame{{QRect(18, 18, 16, 16), QRect(41, 18, 16, 16), QRect(64, 18, 16, 16)}, enabled, 16, {}};
-    const auto raw = native::renderWindowButtons(frame);
+    const auto raw = renderer.render(frame);
+    if (enabled == 7) {
+      renderer.prepare();
+      check(raw.constData() == renderer.render(frame).constData(), "The drag rendered its standard buttons again");
+    }
     const auto size = frame.imageSize();
     check(raw.size() == size.width() * size.height() * 4, "AppKit did not render its control sheet");
     const QImage image(

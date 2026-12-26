@@ -44,9 +44,13 @@ struct MacWindowFrame
   {
     return controls[Close].width() * 2;
   }
+  static QSize imageSizeFor(int side)
+  {
+    return {Count * side, 2 * side};
+  }
   QSize imageSize() const
   {
-    return {Count * buttonPixels(), 2 * buttonPixels()};
+    return imageSizeFor(buttonPixels());
   }
   bool valid(QSizeF source) const
   {
@@ -106,8 +110,16 @@ struct MacWindowFrame
 
 #ifdef Q_OS_MACOS
 namespace native {
-QByteArray renderWindowButtons(const MacWindowFrame &frame);
-}
+class WindowButtonRenderer
+{
+public:
+  void prepare();
+  QByteArray render(const MacWindowFrame &frame) const;
+
+private:
+  QByteArray m_standard;
+};
+} // namespace native
 #endif
 
 } // namespace deskflow::windowshare
