@@ -6,6 +6,7 @@
 // callback wiring. Its native implementation below never touches a display.
 #define WINDOWSHARE_BRIDGE_TEST
 #include "NativeKeyboardAdmission.h"
+#include "ViewerFixture.h"
 #include "main.cpp"
 #include <QCryptographicHash>
 #include <QEventLoop>
@@ -57,7 +58,7 @@ struct NativeHost::Impl
   NativeKeyboardAdmission keyboard;
   std::optional<KeyboardRouteBinding> originalBinding;
   std::uint64_t originalEpoch = 0;
-  unsigned captureRate = defaultCaptureRate;
+  CaptureSettings capture;
 };
 NativeHost::NativeHost(QString, QObject *parent) : QObject(parent), m_impl(std::make_unique<Impl>())
 {
@@ -87,16 +88,16 @@ void NativeHost::prepareWindowDragDisplay()
 void NativeHost::setWindowFamiliesEnabled(bool)
 {
 }
-bool NativeHost::setCaptureFrameRate(unsigned rate)
+bool NativeHost::setCaptureSettings(CaptureSettings settings)
 {
-  if (!validCaptureRate(rate))
+  if (!validCaptureRate(settings.frameRate))
     return false;
-  m_impl->captureRate = rate;
+  m_impl->capture = settings;
   return true;
 }
-unsigned NativeHost::captureFrameRate() const
+CaptureSettings NativeHost::captureSettings() const
 {
-  return m_impl->captureRate;
+  return m_impl->capture;
 }
 // Enumeration completes only when the test invokes onCatalog.
 void NativeHost::refresh()
@@ -341,9 +342,9 @@ struct BridgeTestAccess
   {
     bridge.m_familyCapable = true;
   }
-  static unsigned captureRate(const Bridge &bridge)
+  static CaptureSettings captureSettings(const Bridge &bridge)
   {
-    return bridge.m_native ? bridge.m_native->captureFrameRate() : 0;
+    return bridge.m_native->captureSettings();
   }
   static void fakeClipboard(Bridge &bridge, ClipboardFixtureData &data)
   {
@@ -547,6 +548,20 @@ struct BridgeTestAccess
   static void frame(Bridge &bridge, std::uint64_t session, std::uint64_t epoch, const QByteArray &bytes)
   {
     bridge.m_native->onFrame(session, epoch, 1, bytes);
+  }
+  static void openRetinaWindow(Bridge &bridge)
+  {
+    QJsonObject metadata{
+        {"width", 400},
+        {"height", 300},
+        {"geometry", 1},
+        {"codec", "h264"},
+        {"pixelWidth", 800},
+        {"pixelHeight", 600},
+        {"title", "Retina fixture"}
+    };
+    fixture::addMacControls(metadata);
+    bridge.m_native->onOpened(91, 2, metadata);
   }
   static void closed(Bridge &bridge, std::uint64_t session)
   {
@@ -758,6 +773,7 @@ void delayedViewerCleanup()
   BridgeTestAccess::receive(bridge, opened);
   QPointer<Viewer> old = BridgeTestAccess::viewer(bridge, 91);
   check(old, "Opened did not register a viewer");
+  check(!old->mediaMetrics(), "Saved network enabled wired metrics");
   const auto delayedReturn = old->onReturned;
 
   // A peer can reuse an incarnation before Qt processes DeleteOnClose. Both
@@ -910,6 +926,55 @@ void initialExportWaitsForCatalog(const Identity &hostIdentity, const Identity &
   BridgeTestAccess::catalog(host, {});
   QCoreApplication::processEvents();
   check(exportedWindows.size() == 2, "Catalog refresh repeated an initial export");
+}
+
+void wiredRetinaPlayback(const Identity &hostIdentity, const Identity &viewerIdentity)
+{
+  AutomaticNative native;
+  Bridge host(
+      true, hostIdentity, parseFingerprint(viewerIdentity.fingerprint()), QString{}, 0, 0, true, false, 60, true
+  );
+  Bridge receiver(false, viewerIdentity, parseFingerprint(hostIdentity.fingerprint()), QString{}, 0, 0, false);
+  check(host.listen(QHostAddress::LocalHost, 0), "Cannot listen for wired viewer");
+#ifdef Q_OS_LINUX
+  const QHostAddress source("127.0.0.2");
+#else
+  const QHostAddress source(QHostAddress::LocalHost);
+#endif
+  receiver.connectTo("127.0.0.1", BridgeTestAccess::port(host), source);
+  check(
+      waitUntil([&] { return BridgeTestAccess::established(host) && BridgeTestAccess::established(receiver); }),
+      "Source-bound Bridge failed negotiation"
+  );
+  BridgeTestAccess::openRetinaWindow(host);
+  QPointer<Viewer> viewer;
+  check(
+      waitUntil([&] {
+        viewer = BridgeTestAccess::viewer(receiver, 91);
+        const auto *channel = BridgeTestAccess::channel(host);
+        return viewer && channel && channel->readyForFrame();
+      }),
+      "Wired Bridge did not open a viewer"
+  );
+  check(viewer->mediaMetrics().has_value(), "Wired viewer did not start bounded timing");
+  auto report = wiredVideoReport(*viewer->mediaMetrics(), {});
+  check(
+      !report.contains("tcpSmoothedRttMs") && !report.contains("receiveToQtPaintP95UpperMs") &&
+          !report.contains("pixelWidth"),
+      "A missing timing or resolution was reported as zero"
+  );
+  BridgeTestAccess::frame(host, 91, 2, fixture::retinaFrame());
+  check(waitUntil([&] { return viewer && viewer->mediaMetrics()->painted == 1; }), "Retina frame did not paint");
+  const auto metrics = *viewer->mediaMetrics();
+  report = wiredVideoReport(metrics, 375);
+  check(
+      viewer->windowFlags().testFlag(Qt::FramelessWindowHint) && report["pixelWidth"].toInt() == 800 &&
+          report["pixelHeight"].toInt() == 600 && report["tcpSmoothedRttMs"].toDouble() == 0.375 &&
+          report["receiveToQtPaintP95UpperMs"].toDouble() == double(*metrics.percentileUpperNs(95)) / 1e6,
+      "Wired viewer lost its Mac title bar, pixel dimensions or independent timings"
+  );
+  BridgeTestAccess::closed(host, 91);
+  check(waitUntil([&] { return !viewer; }), "Wired test viewer outlived its stream");
 }
 
 void congestionRecovery(const Identity &hostIdentity, const Identity &viewerIdentity)
@@ -2917,6 +2982,40 @@ void terminalShutdownOrdering(const Identity &hostIdentity, const Identity &view
 
 void captureRateConfiguration()
 {
+  const CaptureSettings saved{}, wiredSettings{60, true};
+  check(
+      saved.holdingMode() == HoldingDisplayMode{4096, 4096, 1} &&
+          wiredSettings.holdingMode() == HoldingDisplayMode{2880, 1800, 2} && wiredSettings.holdingMode().valid() &&
+          !HoldingDisplayMode{4098, 1800, 2}.valid() && !HoldingDisplayMode{1920, 1080, 0}.valid() &&
+          !HoldingDisplayMode{640, 480, 3}.valid(),
+      "Holding bounds and backing pixel limits changed"
+  );
+  check(
+      saved.pixels(560, 334, 1, true) == CaptureSize{560, 334} &&
+          saved.pixels(560, 334, 2, false) == CaptureSize{1120, 668} &&
+          wiredSettings.pixels(560, 334, 1, false) == CaptureSize{560, 334} &&
+          wiredSettings.pixels(560, 334, 1, true) == CaptureSize{1120, 668} &&
+          wiredSettings.pixels(1920, 1080, 2, true) == CaptureSize{3840, 2160},
+      "Retina must use real backing pixels only after holding placement"
+  );
+  check(
+      wiredSettings.pixels(2880, 1620, 2, true) == CaptureSize{3840, 2160} &&
+          wiredSettings.pixels(1620, 2880, 2, true) == CaptureSize{2160, 3840} &&
+          wiredSettings.pixels(1799, 1799, 2, true) == CaptureSize{2160, 2160} &&
+          wiredSettings.pixels(901, 609, 1, false) == CaptureSize{900, 608},
+      "H.264 bounds, aspect or even alignment changed"
+  );
+  check(
+      saved.averageBitRate(1920, 1080) == 6220800 && saved.averageBitRate(3840, 2160) == 16000000 &&
+          wiredSettings.averageBitRate(1920, 1080) == 16588800 && wiredSettings.averageBitRate(3840, 2160) == 64000000,
+      "Bitrate targets changed"
+  );
+  check(
+      effectiveCaptureRate(wiredSettings.frameRate, true, true) == 60 &&
+          effectiveCaptureRate(wiredSettings.frameRate, false, true) == 10 &&
+          effectiveCaptureRate(wiredSettings.frameRate, false, false) == 2,
+      "Retina must preserve inactive and hidden rates"
+  );
   const auto option = [](const QStringList &arguments) {
     QCommandLineParser parser;
     parser.addOption({"capture-fps", "Capture rate", "fps", "30"});
@@ -2945,8 +3044,13 @@ void captureRateConfiguration()
   }
   for (const auto rate : {30U, 60U}) {
     Bridge host(true, Identity{QSslCertificate{}, QSslKey{}}, QByteArray(32, '\0'), {}, 0, 0, false, false, rate);
-    check(BridgeTestAccess::captureRate(host) == rate, "Bridge did not apply the selected native capture rate");
+    check(
+        BridgeTestAccess::captureSettings(host) == CaptureSettings{rate, false},
+        "Bridge did not apply the selected native capture rate"
+    );
   }
+  Bridge wired(true, Identity{QSslCertificate{}, QSslKey{}}, QByteArray(32, '\0'), {}, 0, 0, true, false, 60, true);
+  check(BridgeTestAccess::captureSettings(wired) == CaptureSettings{60, true}, "Bridge lost the Retina policy");
 }
 void shutdownSupersedesDeferredCleanup(const Identity &hostIdentity, const Identity &viewerIdentity)
 {
@@ -3010,6 +3114,7 @@ int main(int argc, char **argv)
     initialExportWaitsForCatalog(hostIdentity, viewerIdentity);
     focusedClipboardPolicies(hostIdentity, viewerIdentity);
     focusedClipboardRoundTrip(hostIdentity, viewerIdentity);
+    wiredRetinaPlayback(hostIdentity, viewerIdentity);
     congestionRecovery(hostIdentity, viewerIdentity);
     negotiatedMediaRecovery(hostIdentity, viewerIdentity);
     reconnectRefusedThenAvailable(hostIdentity, viewerIdentity);

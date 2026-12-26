@@ -291,12 +291,189 @@ def connection_options(options):
     return {**options, 'macAddress': str(address)}
 
 
-def configuration(root, profile, peer, options):
+WIRED_NETWORKS = tuple(ipaddress.ip_network(net) for net in
+                       ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16'))
+
+
+def wired_addresses(pair):
+    """Explicit addresses only. No discovery, DNS, default gateway or network changes."""
+    require(isinstance(pair, (list, tuple)) and len(pair) == 2 and all(isinstance(x, str) for x in pair),
+            'Enter the Mac and Ubuntu wired IPv4 addresses')
+    try:
+        mac, ubuntu = (ipaddress.IPv4Address(x) for x in pair)
+    except ValueError as error:
+        raise ValueError('Enter numeric IPv4 addresses for the Mac and Ubuntu cable ports') from error
+    require((str(mac), str(ubuntu)) == tuple(pair), 'Use ordinary dotted IPv4 addresses without leading zeros')
+    require(mac != ubuntu and any(mac in network and ubuntu in network for network in WIRED_NETWORKS),
+            'Use two different private IPv4 addresses on the same cable subnet')
+    return str(mac), str(ubuntu)
+
+
+def network_info(*args):
+    result = subprocess.run(args, env={'LC_ALL': 'C', 'PATH': '/usr/sbin:/sbin:/usr/bin:/bin'},
+                            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=3)
+    require(result.returncode == 0, 'Cannot verify the direct route. Connect the cable and check both wired addresses.')
+    return result.stdout
+
+
+def on_link(local, peer, prefix):
+    subnet = ipaddress.ip_interface(f'{local}/{prefix}').network
+    require(subnet.prefixlen > 0 and ipaddress.ip_address(peer) in subnet and
+            (subnet.prefixlen == 31 or not {str(subnet.network_address), str(subnet.broadcast_address)} & {local, peer}),
+            'The wired addresses must be usable hosts on the same directly connected subnet')
+
+
+def mac_ports():
+    ports = network_info('/usr/sbin/networksetup', '-listallhardwareports')
+    return {device: label for label, device in
+            re.findall(r'^Hardware Port: (.+)\nDevice: ((?:en|bridge)\d+)$', ports, re.M)}
+
+
+def mac_wired(label, state):
+    return bool(label and not re.search(r'wi-?fi|airport|wireless', label, re.I) and
+                (re.search(r'thunderbolt|ethernet', label, re.I) or re.search(r'\b[\d.]+base', state, re.I)))
+
+
+def mac_addresses(state):
+    if not re.search(r'^\s*status: active$', state, re.M):
+        return []
+    return [(addr, ipaddress.IPv4Address(int(mask, 16))) for addr, mask in
+            re.findall(r'^\s*inet ([\d.]+) netmask (0x[0-9a-fA-F]+)\b', state, re.M)]
+
+
+def mac_link(local, peer):
+    route = network_info('/sbin/route', '-n', 'get', '-inet', peer)
+    match = re.search(r'^\s*interface:\s*((?:en|bridge)\d+)\s*$', route, re.M)
+    require(match and re.search(r'^\s*flags:\s*<[^>]*\bUP\b', route, re.M) and
+            not re.search(r'\b(GATEWAY|REJECT|BLACKHOLE)\b', route),
+            'No direct cable route. Check the Mac Thunderbolt Bridge or Ethernet address and subnet.')
+    device = match[1]
+    state = network_info('/sbin/ifconfig', device)
+    require(mac_wired(mac_ports().get(device), state),
+            'The route must use Thunderbolt Bridge or Ethernet. Wi-Fi cannot carry a wired session.')
+    masks = [mask for ip, mask in mac_addresses(state) if ip == local]
+    require(len(masks) == 1, 'The Mac cable port is inactive or does not have the requested address')
+    on_link(local, peer, masks[0])
+    return device
+
+
+def linux_wired(device):
+    if not isinstance(device, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,15}', device) or device in ('.', '..'):
+        return False
+    sysfs = Path('/sys/class/net') / device
+    return (sysfs / 'device').exists() and not any((sysfs / name).exists() for name in ('wireless', 'phy80211'))
+
+
+def linux_info(*args):
+    result = json.loads(network_info('ip', '-j', *args))
+    require(isinstance(result, list) and all(isinstance(item, dict) for item in result), 'Invalid iproute2 response')
+    return result
+
+
+def linux_addresses(link):
+    flags, addresses = link.get('flags'), link.get('addr_info')
+    if (link.get('link_type') != 'ether' or not isinstance(flags, list) or
+            'UP' not in flags or 'LOWER_UP' not in flags or not isinstance(addresses, list)):
+        return []
+    return [(addr['local'], addr['prefixlen']) for addr in addresses
+            if isinstance(addr, dict) and addr.get('family') == 'inet' and
+            isinstance(addr.get('local'), str) and type(addr.get('prefixlen')) is int and
+            not any(addr.get(flag) for flag in ('tentative', 'dadfailed', 'deprecated'))]
+
+
+def linux_link(local, peer):
+    routes = linux_info('-4', 'route', 'get', peer)
+    require(len(routes) == 1 and routes[0].get('prefsrc') == local and
+            not any(key in routes[0] for key in ('gateway', 'via', 'nexthops')),
+            'No direct cable route. Check the Ubuntu Thunderbolt or Ethernet address and subnet.')
+    device = routes[0].get('dev', '')
+    require(linux_wired(device),
+            'Use a physical Thunderbolt or Ethernet interface. Wi-Fi cannot carry a wired session.')
+    links = linux_info('address', 'show', 'dev', device)
+    require(len(links) == 1 and links[0].get('ifname') == device, 'Unexpected Ubuntu cable port')
+    prefixes = [prefix for ip, prefix in linux_addresses(links[0]) if ip == local]
+    require(len(prefixes) == 1, 'The Ubuntu cable port is inactive or does not have the requested address')
+    on_link(local, peer, prefixes[0])
+    return device
+
+
+def cable_ports(role):
+    """Suggest only active, local wired addresses. Never infer a peer on a multi-host network."""
+    ports = []
+    def add(device, addresses):
+        for address, prefix in addresses:
+            interface = ipaddress.IPv4Interface(f'{address}/{prefix}')
+            subnet = interface.network
+            if (not any(interface.ip in net for net in WIRED_NETWORKS) or not 0 < subnet.prefixlen < 32 or
+                    (subnet.prefixlen < 31 and interface.ip in (subnet.network_address, subnet.broadcast_address))):
+                continue
+            item = {'interface': device, 'local': str(interface.ip), 'prefix': subnet.prefixlen}
+            if subnet.prefixlen in (30, 31):
+                item['peer'] = str(next(ip for ip in subnet.hosts() if ip != interface.ip))
+            ports.append(item)
+    if (role, sys.platform) == ('mac', 'darwin'):
+        labels = mac_ports()
+        states = network_info('/sbin/ifconfig', '-a')
+        for match in re.finditer(r'^((?:en|bridge)\d+):.*?(?=^\S|\Z)', states, re.M | re.S):
+            if mac_wired(labels.get(match[1]), match[0]):
+                add(match[1], mac_addresses(match[0]))
+    elif (role, sys.platform) == ('ubuntu', 'linux'):
+        for link in linux_info('address', 'show'):
+            if linux_wired(link.get('ifname')):
+                add(link['ifname'], linux_addresses(link))
+    else:
+        raise ValueError('Check this link on its own computer')
+    return {'ports': ports, 'inputStarted': False}
+
+
+def wired_link(role, pair):
+    mac, ubuntu = wired_addresses(pair)
+    require((role, sys.platform) in (('mac', 'darwin'), ('ubuntu', 'linux')), 'Check this link on its own computer')
+    local, peer = (mac, ubuntu) if role == 'mac' else (ubuntu, mac)
+    device = (mac_link if role == 'mac' else linux_link)(local, peer)
+    # A UDP connect asks the kernel to select a source address without sending
+    # a packet. Also catches competing routes and aliases on the same adapter.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect((peer, 9))
+        require(probe.getsockname()[0] == local, 'The system would use a different source address for the cable')
+    return {'interface': device, 'local': local, 'peer': peer}
+
+
+def port_speed(device):
+    """Optional link rate in Mbit/s. A virtual interface can have no rate."""
+    try:
+        if sys.platform == 'darwin':
+            state = network_info('/sbin/ifconfig', device)
+            media = re.search(r'^\s*media:\s+[^\n]*?\b(\d{1,7}(?:\.\d+)?)(G?)base', state, re.M | re.I)
+            if not media:
+                return None
+            rate = int(float(media[1]) * (1000 if media[2] else 1))
+        else:
+            rate = int((Path('/sys/class/net') / device / 'speed').read_text(encoding='ascii').strip())
+        return rate if 0 < rate <= 1_000_000 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def check_link(root, pair):
+    link = run(root, dry_run=True, wired=pair)['wired']
+    # Keep speed out of the supervised route identity. A renegotiated
+    # Ethernet rate on the same port must not end an active drag.
+    speed = port_speed(link['interface'])
+    if speed:
+        link = {**link, 'reportedMbps': speed}
+    return {'wired': link, 'inputStarted': False}
+
+
+def configuration(root, profile, peer, options, *, wired=None, standard_video=False):
     """Deterministic real runtime configuration; no test source or automatic export."""
     local = profile['local']
     public_identity(local)
     public_identity(peer)
     options = connection_options(options)
+    if wired is not None:
+        mac_address, ubuntu_address = wired_addresses(wired)
+        options['macAddress'] = mac_address
     directory = configuration_root(root, profile)
     require(local['role'] != peer['role'] and local['name'] != peer['name'], 'Pair one Mac with a differently named Ubuntu')
     mac, ubuntu = (local, peer) if local['role'] == 'mac' else (peer, local)
@@ -328,6 +505,8 @@ def configuration(root, profile, peer, options):
             'journal': str(root / 'restore.json'), 'holdingDisplay': True, 'headless': True,
             'shareClipboardText': options['clipboardText'],
             'inputPeerPairs': [{'deskflowPeerPin': peer['coreFingerprint'], 'windowSharePeerPin': peer['windowFingerprint']}]}
+        if wired is not None and not standard_video:
+            files['host.json'].update(captureFps=60, retina=True)
         files['tls/trusted-clients'] = 'v2:sha256:' + peer['coreFingerprint'] + '\n'
     else:
         settings['client'] = {'remoteHost': options['macAddress'], 'languageSync': 'false'}
@@ -335,6 +514,9 @@ def configuration(root, profile, peer, options):
             'connect': options['macAddress'], 'port': options['windowPort'],
             'identity': str(root / 'window-identity'), 'peerPin': peer['windowFingerprint'],
             'screen': options['screen'], 'shareClipboardText': options['clipboardText']}
+        if wired is not None:
+            settings['core']['interface'] = ubuntu_address
+            files['provider.json']['sourceAddress'] = ubuntu_address
         files['tls/trusted-servers'] = 'v2:sha256:' + peer['coreFingerprint'] + '\n'
     files['core.ini'] = ini(settings)
     return files
@@ -436,18 +618,43 @@ def update(root, core, windowshare, changes=None):
                 'configuration': str(configuration_root(root, candidate))}
 
 
-def launch_plan(root):
+def write_session_files(directory, files):
+    """Materialize only per-run files. The approved certificate and server layout stay in place."""
+    private_root(directory)
+    (directory / 'tls').mkdir(mode=0o700)
+    for name, value in files.items():
+        if name != 'server.conf':
+            (write_json if isinstance(value, dict) else write)(directory / name, value)
+
+
+def launch_plan(root, *, wired=None, standard_video=False, resources=None):
     profile = load(root)
     connection = validate_connection(root, profile)
     require(connection is not None, 'Pair this setup before starting sharing')
     directory = configuration_root(root, profile)
     mac = profile['local']['role'] == 'mac'
+    require(not standard_video or (mac and wired is not None), 'Use --standard-video with --wired on the Mac')
+    extra = {}
+    if wired is not None:
+        link = wired_link(profile['local']['role'], wired)
+        files = configuration(root, profile, connection['peer'], connection['options'],
+                              wired=wired, standard_video=standard_video)
+        extra['wired'] = link
+        if mac:
+            extra['video'] = 'standard' if standard_video else 'retina-60'
+        # Keep the approved key, journal and server layout at their original
+        # paths. Core finds its trust database relative to the temporary INI.
+        # Only a real run creates files; dry-run describes their future paths.
+        directory = root / '<temporary-wired-session>'
+        if resources is not None:
+            directory = Path(resources.enter_context(tempfile.TemporaryDirectory(dir=root, prefix='.wired-')))
+            write_session_files(directory, files)
     args = [profile['core'], 'server' if mac else 'client', '--new-instance', '--settings', str(directory / 'core.ini'),
             ('--windowshare-host-config=' if mac else '--windowshare-gnome-config=') +
             str(directory / ('host.json' if mac else 'provider.json'))]
     return {'role': profile['local']['role'], 'command': args, 'layout': 'Ubuntu above Mac',
             'automaticExport': False, 'journal': str(root / 'restore.json'),
-            'log': str(root / 'logs/session.log'), 'peer': connection['peer']['name']}
+            'log': str(root / 'logs/session.log'), 'peer': connection['peer']['name'], **extra}
 
 
 def inspect_profile(root, core=None, windowshare=None):
@@ -657,9 +864,10 @@ def stop_child(process, endpoint, output):
         return {'method': 'signal-fallback', 'exitCode': process.returncode, 'ipcError': str(error)}
 
 
-def run(root, dry_run=False, control_fd=None):
+def run(root, dry_run=False, control_fd=None, *, wired=None, standard_video=False):
     with locked(root), contextlib.ExitStack() as session_locks:
-        plan = launch_plan(root)
+        plan = launch_plan(root, wired=wired, standard_video=standard_video,
+                           resources=None if dry_run else session_locks)
         if dry_run:
             return plan
         if control_fd is not None:
@@ -692,6 +900,11 @@ def run(root, dry_run=False, control_fd=None):
         output = None
         result = {'startedAt': now(), 'role': plan['role'], 'automaticExport': False}
         try:
+            if wired is not None:
+                require(wired_link(plan['role'], wired) == plan['wired'], 'The wired route changed during startup')
+                result['wired'] = plan['wired']
+                if 'video' in plan:
+                    result['video'] = plan['video']
             logger.info('SESSION %s', json.dumps(result))
             # Closing the GUI (including a crash) closes its pipe. Do not start
             # native input if the controller went away during setup checks.
@@ -709,6 +922,7 @@ def run(root, dry_run=False, control_fd=None):
                 selector.register(process.stdout, selectors.EVENT_READ, 'output')
                 if control_fd is not None:
                     selector.register(control_fd, selectors.EVENT_READ, 'controller')
+                next_check = time.monotonic() + 2
                 while process.poll() is None and not stop_requested:
                     for key, _ in selector.select(timeout=0.5):
                         if key.data == 'controller':
@@ -721,9 +935,19 @@ def run(root, dry_run=False, control_fd=None):
                         output.drain()
                         if output.eof:
                             selector.unregister(key.fileobj)
+                    if wired is not None and not stop_requested and time.monotonic() >= next_check:
+                        try:
+                            require(wired_link(plan['role'], wired) == plan['wired'], 'The wired route changed')
+                        except (ValueError, OSError, subprocess.SubprocessError) as error:
+                            result['stopReason'] = 'wired-link-lost'
+                            logger.warning('Wired session stopping: %s', error)
+                            stop_requested = True
+                        next_check = time.monotonic() + 2
             if stop_requested:
                 result['stop'] = stop_child(process, root / 'runtime/deskflow-core', output)
             result.update(exitCode=output.wait(5), stopRequested=stop_requested)
+            if result.get('stopReason') == 'wired-link-lost':
+                raise ValueError('The cable link was lost. Sharing stopped. Check the cable or restart on the saved network.')
         except Exception as error:
             result['error'] = str(error)
             raise
@@ -766,6 +990,14 @@ def main():
     launch.add_argument('--profile', type=Path, required=True)
     launch.add_argument('--dry-run', action='store_true', help='Print the launch plan without starting processes')
     launch.add_argument('--control-stdin', action='store_true', help='Stop if the graphical controller closes its input pipe')
+    launch.add_argument('--wired', nargs=2, metavar=('MAC_IP', 'UBUNTU_IP'),
+                        help='Use direct Thunderbolt or Ethernet for this session with Retina capture on the Mac')
+    launch.add_argument('--standard-video', action='store_true', help='Keep standard capture quality on the wired Mac')
+    link = sub.add_parser('check-link', help='Check the local cable route without starting either connection')
+    link.add_argument('--profile', type=Path, required=True)
+    link.add_argument('--wired', nargs=2, metavar=('MAC_IP', 'UBUNTU_IP'), required=True)
+    ports = sub.add_parser('cable-ports', help='List local active cable addresses without looking for peers')
+    ports.add_argument('--profile', type=Path, required=True)
     inspect = sub.add_parser('inspect', help='Read saved setup without starting input')
     inspect.add_argument('--profile', type=Path, required=True)
     inspect.add_argument('--core', type=Path)
@@ -798,13 +1030,18 @@ def main():
         result = configure_provider(private_root(args.profile), args.operation)
     elif args.command == 'permissions':
         result = configure_mac_permissions(private_root(args.profile), args.operation)
+    elif args.command == 'check-link':
+        result = check_link(private_root(args.profile), args.wired)
+    elif args.command == 'cable-ports':
+        result = cable_ports(run(private_root(args.profile), dry_run=True)['role'])
     elif args.command == 'update':
         changes = {key: getattr(args, field) for key, field in
                    [('macAddress', 'mac_address'), ('corePort', 'core_port'), ('windowPort', 'window_port'),
                     ('screen', 'screen'), ('clipboardText', 'clipboard_text')] if getattr(args, field) is not None}
         result = update(private_root(args.profile), args.core, args.windowshare, changes)
     else:
-        result = run(private_root(args.profile), args.dry_run, sys.stdin.fileno() if args.control_stdin else None)
+        result = run(private_root(args.profile), args.dry_run, sys.stdin.fileno() if args.control_stdin else None,
+                     wired=args.wired, standard_video=args.standard_video)
     print(json.dumps(result, indent=2))
     return int(result.get('exitCode', 0) != 0)
 

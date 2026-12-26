@@ -284,6 +284,7 @@ void LocalInputHostBootstrap::validateOptions(const QStringList &names) const
       "core-input-peer-pairs",
       "share-clipboard-text",
       "capture-fps",
+      "retina",
       "input-evidence-config"
   };
   QSet<QString> seen;
@@ -341,7 +342,7 @@ LocalInputHostConfiguration LocalInputHostConfiguration::load(const QString &con
   const auto object = document.object();
   const QSet<QString> allowed{"version",    "listen",         "port",     "identity",       "peerPin",
                               "journal",    "holdingDisplay", "headless", "inputPeerPairs", "shareClipboardText",
-                              "captureFps", "inputEvidence"};
+                              "captureFps", "inputEvidence",  "retina"};
   for (auto it = object.begin(); it != object.end(); ++it)
     require(allowed.contains(it.key()), "Unknown WindowShare host configuration field");
   require(integerField(object, "version", 1, 1) == 1, "Unsupported WindowShare host configuration version");
@@ -382,6 +383,13 @@ LocalInputHostConfiguration LocalInputHostConfiguration::load(const QString &con
     const auto rate = integerField(object, "captureFps", 30, 60);
     require(validCaptureRate(static_cast<unsigned>(rate)), "WindowShare captureFps must be 30 or 60");
     arguments.append({"--capture-fps", QString::number(rate)});
+  }
+  if (object.contains("retina")) {
+    require(object["retina"].isBool(), "WindowShare retina must be a boolean");
+    if (object["retina"].toBool()) {
+      require(object["holdingDisplay"].toBool(), "Retina capture requires the holding display");
+      arguments.append("--retina");
+    }
   }
   if (object.contains("inputPeerPairs")) {
     require(object["inputPeerPairs"].isArray(), "WindowShare input peer pairs must be a JSON array");

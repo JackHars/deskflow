@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
  */
 #pragma once
+#include "CaptureSettings.h"
 #include "ClipboardText.h"
 #include "Core.h"
 #include "KeyboardRoute.h"
@@ -41,8 +42,8 @@ public:
   // for associated children instead of receiving unknown session metadata.
   void setWindowFamiliesEnabled(bool enabled);
   // Startup configuration only; rejects unsupported rates or live exports.
-  bool setCaptureFrameRate(unsigned framesPerSecond);
-  unsigned captureFrameRate() const;
+  bool setCaptureSettings(CaptureSettings settings);
+  CaptureSettings captureSettings() const;
   void refresh();
   // Workspace sleep/deactivation fences new work immediately and reopens only
   // after wake/activation plus exact durable restoration. Emergency return is

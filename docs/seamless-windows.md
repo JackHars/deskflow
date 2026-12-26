@@ -13,6 +13,37 @@ The application continues running on the Mac. Pulling back across the
 entry edge before release cancels a preview. A quick release before the
 first preview keeps the window local.
 
+### Wired sharing and Retina capture
+
+Choose **USB-C / Ethernet** on both computers to carry input, window
+controls and video over a direct wired network. See
+[cable setup](../deploy/windowshare/seamless-profile.md#direct-cable-over-usb-c-or-ethernet)
+for Thunderbolt networking, Ethernet and the preflight checks. The choice
+applies to the current session. Wi-Fi remains the default.
+
+The wired Mac preset requests a 2880×1800-point holding display with
+verified 2× backing pixels. A 560×334-point window can send 1120×668 pixels
+while retaining its original logical size and control positions. Large
+frames fit within 3840×2160 pixels or the portrait equivalent, preserving
+aspect with even H.264 dimensions. The foreground target is 60 fps with
+an average bitrate target of 4–64 Mbit/s per window. VideoToolbox tries
+its low-latency hardware mode and can fall back to real-time Main profile.
+Inactive windows use 10 fps and hidden windows use 2 fps. Network bandwidth,
+encoding, decoding, scaling and display refresh all affect responsiveness.
+
+If a maximized Ubuntu client exceeds the Retina holding display, the Mac
+fits the requested logical size proportionally before the normal journaled
+resize. For example, a 3440×1408 client requests a 2880×1179 Mac source
+with up to 3840×1572 video. At 4/3 scaling the same client asks for
+2580×1056 points, which already fit. The actual frame reported by macOS
+still determines the mapping. An app can constrain its size.
+
+On Wayland, a provisional preview waits for the first frame callback on
+its own surface before asking GNOME to place it. Work areas and placement
+use compositor coordinates. Video pixels, client points and the Mac
+controls retain their independent mapping. The existing exact placement
+and repaint checks still run before the drop can commit.
+
 ### Window controls on Ubuntu
 
 For a standard Mac window with verified title bar controls, the viewer
@@ -525,6 +556,10 @@ mode. Ordinary builds and invocations continue to use their existing backend.
 The JSON configuration has a closed schema. `version`, `viewerExecutable`,
 `connect`, `identity` and `peerPin` are required. `port` defaults to 24810 and
 `screen` to 0. `exportWindow` is an optional nonzero uint32 decimal string.
+Optional `sourceAddress` binds the viewer's TLS socket, including retries,
+to the local Ubuntu IPv4 address. It requires a distinct numeric IPv4
+`connect` address. The wired launcher also binds the Core client to this
+source and verifies the physical interface.
 `shareClipboardText` is an optional boolean, default false; sharing also
 requires the host's explicit policy and exact current exported-window focus.
 The executable must be an existing absolute executable path; identity must be
@@ -803,7 +838,10 @@ to that packaged core. The file must be a regular JSON file of at most 16 KiB:
 }
 ```
 
-`holdingDisplay`, `headless`, `inputPeerPairs` and `shareClipboardText` are optional.
+`holdingDisplay`, `headless`, `inputPeerPairs`, `captureFps`, `retina` and
+`shareClipboardText` are optional. Boolean `retina` defaults to false. True
+requires `holdingDisplay` and corresponds to `--retina` on the Mac companion.
+The wired launcher selects `"retina": true` and `"captureFps": 60` together.
 Text clipboard sharing defaults off and requires both peers to opt in; see the
 [focused clipboard policy](../deploy/windowshare/focused-clipboard.md).
 Use the Mac's actual interface

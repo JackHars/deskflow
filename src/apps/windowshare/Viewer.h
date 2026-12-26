@@ -224,6 +224,7 @@ private:
   bool m_viewportClosed = false;
   std::optional<WaylandViewportGeometry> m_paintedWayland;
   std::optional<WaylandWindowAssociation> m_waylandAssociation;
+  std::unique_ptr<WaylandPreviewFrame> m_previewFrame;
   QTimer m_viewportNotification;
 #ifdef WINDOWSHARE_X11
   friend class ViewerX11Observer;

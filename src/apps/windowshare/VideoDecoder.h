@@ -22,6 +22,7 @@ public:
     QString error;
     bool hardwareFrame = false;
     bool reusedTransferBuffer = false;
+    bool reusedConversion = false;
   };
 
   explicit VideoDecoder(bool preferHardware = true);

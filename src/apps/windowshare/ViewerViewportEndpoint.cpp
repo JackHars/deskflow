@@ -75,20 +75,11 @@ void ViewerViewportBootstrap::validateOptions(const QStringList &options) const
 {
   if (!inherited())
     return;
-  const QSet<QString> allowed{
-      "gnome-viewport-fd",
-      "enable-seamless",
-      "headless",
-      "connect",
-      "port",
-      "identity",
-      "peer-pin",
-      "screen",
-      "export-window",
-      "quit-after",
-      "share-clipboard-text",
-      "capture-fps"
-  };
+  const QSet<QString> allowed{"gnome-viewport-fd", "enable-seamless", "headless",
+                              "connect",           "source-address",  "port",
+                              "identity",          "peer-pin",        "screen",
+                              "export-window",     "quit-after",      "share-clipboard-text",
+                              "capture-fps"};
   QSet<QString> seen;
   for (const auto &option : options) {
     require(allowed.contains(option) && !seen.contains(option), "Invalid inherited viewport option");

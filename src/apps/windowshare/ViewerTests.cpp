@@ -4,6 +4,7 @@
  */
 #include "VideoDecoder.h"
 #include "Viewer.h"
+#include "ViewerFixture.h"
 
 #include <QApplication>
 #include <QEventLoop>
@@ -18,6 +19,7 @@
 #include <QWindow>
 #include <cmath>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 using namespace deskflow::windowshare;
@@ -147,13 +149,13 @@ void mouse(
   QCoreApplication::sendEvent(&viewer, &event);
 }
 
-void makeReady(Viewer &viewer, Recording &recording)
+void makeReady(Viewer &viewer, Recording &recording, const QByteArray &pixels = frame())
 {
   viewer.show();
   QCoreApplication::processEvents();
   check(!viewer.firstFramePainted(), "Viewer declared ready without decoded pixels");
   check(recording.count(MessageType::Ready) == 0, "Ready sent before decoding");
-  viewer.receiveFrame(frame(), viewer.geometryRevision());
+  viewer.receiveFrame(pixels, viewer.geometryRevision());
   check(waitUntil([&] { return viewer.firstFramePainted(); }), "First video frame was not decoded and painted");
   check(recording.count(MessageType::Ready) == 1, "First painted frame did not send one Ready");
 }
@@ -299,6 +301,36 @@ void testDecoder()
     const auto value = result.image.pixelColor(32, 24);
     check(i % 2 ? value.blue() > 230 : value.red() > 230, "Reused conversion image has stale pixels");
   }
+  decoder.reset();
+  auto first = decoder.decode(frame());
+  QImage alias = first.image;
+  first.image = {};
+  auto next = decoder.decode(blue);
+  check(
+      !first.reusedConversion && !next.reusedConversion && alias.pixelColor(32, 24).red() > 230,
+      "A shared conversion was returned to the cache early"
+  );
+  // The last reference commonly disappears on the GUI thread, while the
+  // decoder and pool belong to a worker.
+  std::thread retire([copy = std::move(alias)]() mutable { copy = {}; });
+  retire.join();
+  auto recycled = decoder.decode(blue);
+  check(
+      recycled.reusedConversion && recycled.image.pixelColor(32, 24).blue() > 230,
+      "Last release on another thread did not recycle the conversion buffer"
+  );
+  const auto larger = decoder.decode(fixture::retinaFrame());
+  check(
+      !larger.reusedConversion && larger.image.size() == QSize(800, 600),
+      "Different image dimensions reused stale conversion storage"
+  );
+  decoder.reset();
+  next.image = {};
+  recycled.image = {};
+  check(
+      !decoder.decode(blue).reusedConversion && larger.image.size() == QSize(800, 600),
+      "An old pool repopulated the new decoder or lost an outstanding image"
+  );
 }
 
 void testHardwareTransferReuse()
@@ -549,26 +581,7 @@ void testProvisionalWindowDrag()
 QJsonObject macMetadata(int enabled = 7)
 {
   auto description = metadata(1, 400, 300);
-  const MacWindowFrame frame{{QRect(8, 8, 16, 16), QRect(31, 8, 16, 16), QRect(54, 8, 16, 16)}, enabled, 16, {}};
-  description.insert("macFrame", frame.json());
-  QImage pixels(frame.imageSize(), QImage::Format_RGBA8888_Premultiplied);
-  pixels.fill(Qt::transparent);
-  QPainter paint(&pixels);
-  const std::array<QColor, 3> colors{Qt::red, Qt::yellow, Qt::green};
-  const int side = frame.buttonPixels();
-  for (int i = 0; i < MacWindowFrame::Count; ++i) {
-    paint.setBrush(colors[i]);
-    paint.drawEllipse(QRect(i * side + 2, 2, side - 4, side - 4));
-    paint.setBrush(colors[i].darker(150));
-    paint.drawEllipse(QRect(i * side + 2, side + 2, side - 4, side - 4));
-  }
-  paint.end();
-  description.insert(
-      "macButtonAtlas",
-      QString::fromLatin1(
-          QByteArray::fromRawData(reinterpret_cast<const char *>(pixels.constBits()), pixels.sizeInBytes()).toBase64()
-      )
-  );
+  fixture::addMacControls(description, enabled);
   return description;
 }
 
@@ -706,6 +719,45 @@ void testMacWindowFrame()
   check(
       pixel({6, 6}).alpha() > 200 && tallPixel({26, 26}) == QColor(Qt::red),
       "Taller corner clipping affected the short title bar or obscured the close control"
+  );
+}
+
+void testRetinaWindowFrame()
+{
+  const auto pixels = fixture::retinaFrame();
+  auto description = macMetadata();
+  description["pixelWidth"] = 800;
+  description["pixelHeight"] = 600;
+  Recording recording;
+  Viewer viewer(71, 3, description);
+  recording.attach(viewer);
+  viewer.resize(540, 444); // 1.35x client mapping, with letterboxing.
+  makeReady(viewer, recording, pixels);
+  makeFocused(viewer, recording);
+  const auto shot = viewer.grab().toImage();
+  const auto sample = [&](QPointF p) {
+    return shot.pixelColor((macClientPoint(viewer, p) * shot.devicePixelRatio()).toPoint());
+  };
+  check(
+      viewer.windowFlags().testFlag(Qt::FramelessWindowHint) && sample({16, 16}) == QColor(Qt::red) &&
+          sample({39, 16}) == QColor(Qt::yellow) && sample({62, 16}) == QColor(Qt::green) &&
+          sample({100, 100}).lightness() < 75,
+      "Retina video moved or obscured the native window controls"
+  );
+  check(
+      sample({1, 1}).alpha() == 0 && sample({398, 1}).alpha() == 0 && sample({1, 298}).alpha() == 0 &&
+          sample({398, 298}).alpha() == 0 && shot.pixelColor(shot.width() / 2, 1).alpha() == 0 &&
+          sample({200, 1}).alpha() == 255 && sample({200, 298}).alpha() == 255,
+      "Retina corners, letterbox or straight edge coverage changed"
+  );
+  const auto position = macClientPoint(viewer, {16, 16});
+  const auto mapped = viewer.mapToSource(position);
+  check(mapped && near(mapped->x(), 16) && near(mapped->y(), 16), "Retina hit testing used backing pixels");
+  mouse(viewer, QEvent::MouseButtonPress, position);
+  mouse(viewer, QEvent::MouseButtonRelease, position, Qt::LeftButton, Qt::NoButton);
+  check(
+      recording.count(MessageType::Input, "window-close") == 1 && !recording.count(MessageType::Input, "button"),
+      "Retina close must address only the intended Mac control"
   );
 }
 
@@ -1881,6 +1933,7 @@ int main(int argc, char **argv)
     testMappingAndReadiness();
     testProvisionalWindowDrag();
     testMacWindowFrame();
+    testRetinaWindowFrame();
     testMacWindowState();
     testViewportLifecycle();
     testFocusQueueAndOwnership();

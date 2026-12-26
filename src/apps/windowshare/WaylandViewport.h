@@ -74,6 +74,25 @@ bool currentWaylandAssociation(
     QWindow *window, const WaylandViewportGeometry &expected, const WaylandWindowAssociation &association
 );
 
+// One callback on the provisional viewer's own Qt surface. A completed
+// QPainter pass can precede the first Wayland buffer commit and actor map.
+class WaylandPreviewFrame final
+{
+public:
+  WaylandPreviewFrame(QWindow *window, const WaylandViewportGeometry &expected);
+  ~WaylandPreviewFrame();
+  WaylandPreviewFrame(const WaylandPreviewFrame &) = delete;
+  WaylandPreviewFrame &operator=(const WaylandPreviewFrame &) = delete;
+  bool ready() const
+  {
+    return m_ready;
+  }
+
+private:
+  wl_callback *m_callback = nullptr;
+  bool m_ready = false;
+};
+
 // Read-only, bounded observation on the *existing* QtWayland default input
 // event queue. Two ordered wl_display_sync callbacks are chained: the second
 // request is issued only after the first callback. Qt QPA events are dispatched

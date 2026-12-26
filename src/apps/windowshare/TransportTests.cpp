@@ -82,6 +82,10 @@ struct ChannelTestAccess
   {
     return channel.m_socket.socketDescriptor();
   }
+  static QHostAddress remoteAddress(const Channel &channel)
+  {
+    return channel.m_socket.peerAddress();
+  }
   static bool lowDelay(Channel &channel)
   {
     // macOS returns its enabled flag (4), Linux returns 1. Both mean enabled.
@@ -793,7 +797,7 @@ void exercise(const Identity &host, const Identity &client, QByteArray hostPin, 
   } else
     check(!accepted && packets == 0 && closed > 0, "unapproved peer reached application protocol");
 }
-void mediaAndControl(const Identity &host, const Identity &client)
+void mediaAndControl(const Identity &host, const Identity &client, const QHostAddress &source = {})
 {
   Listener listener;
   QEventLoop loop;
@@ -851,7 +855,7 @@ void mediaAndControl(const Identity &host, const Identity &client)
   });
   timeout.start(10000);
   poll.start();
-  peer.connectTo("127.0.0.1", listener.serverPort());
+  peer.connectTo("127.0.0.1", listener.serverPort(), source);
   loop.exec();
   peer.onClosed = {};
   peer.onPacket = {};
@@ -869,6 +873,14 @@ void mediaAndControl(const Identity &host, const Identity &client)
          closeReasons.join("; "))
             .toStdString()
     );
+  if (!source.isNull()) {
+    check(server && ChannelTestAccess::remoteAddress(*server) == source, "wired media lost its source binding");
+#ifdef Q_OS_LINUX
+    check(peer.tcpRoundTripUs().value_or(0) > 0, "Missing passive TCP timing on the authenticated media socket");
+#endif
+    peer.close();
+    check(!peer.tcpRoundTripUs(), "A closed channel retained the previous TCP timing");
+  }
 }
 
 void explicitCertificateErrors(const Identity &host, const Identity &client, QSslError::SslError error)
@@ -1061,6 +1073,31 @@ void encryptedBackpressure(const Identity &host, const Identity &client)
 }
 void closeCauseTests(const Identity &host, const Identity &client)
 {
+  // Failure of an explicit bind must never retry with a wildcard. Exercise
+  // a real failed bind too on systems that reject nonlocal sources.
+  QTcpServer target;
+  check(target.listen(QHostAddress::LocalHost, 0), "Cannot listen for refused binding fixture");
+  QList<QHostAddress> rejected{QHostAddress::AnyIPv4, QHostAddress::LocalHostIPv6, QHostAddress::Broadcast};
+  const QHostAddress absent("192.0.2.254");
+  QTcpSocket probe;
+  if (!probe.bind(absent, 0))
+    rejected.append(absent);
+  for (const auto &source : rejected) {
+    Channel failed(client, parseFingerprint(host.fingerprint()));
+    int closes = 0;
+    CloseCause cause = CloseCause::Network;
+    failed.onClosed = [&](QString, CloseCause reason) {
+      ++closes;
+      cause = reason;
+    };
+    failed.connectTo("127.0.0.1", target.serverPort(), source);
+    waitFor([&] { return closes || target.hasPendingConnections(); }, "Invalid wired source did not close");
+    check(
+        closes == 1 && cause == CloseCause::Local && !target.hasPendingConnections() && !failed.authenticated(),
+        "Unusable wired source fell back to the default address"
+    );
+  }
+
   Channel first(client, parseFingerprint(host.fingerprint()));
   int firstCloses = 0;
   CloseCause firstCause = CloseCause::Network;
@@ -1262,6 +1299,13 @@ int main(int argc, char **argv)
           QSslError::UnableToVerifyFirstCertificate})
       explicitCertificateErrors(host, client, error);
     mediaAndControl(host, client);
+#ifdef Q_OS_LINUX
+    // Linux routes all of 127/8 locally. A distinct address proves the
+    // backend actually retained the bind through connectToHostEncrypted.
+    mediaAndControl(host, client, QHostAddress("127.0.0.2"));
+#else
+    mediaAndControl(host, client, QHostAddress::LocalHost);
+#endif
     closeCauseTests(host, client);
     for (int invalid = 0; invalid < 3; ++invalid)
       serializationFailure(host, client, invalid);

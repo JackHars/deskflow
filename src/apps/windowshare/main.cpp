@@ -4,6 +4,7 @@
  */
 #include "CaptureRate.h"
 #include "ClipboardText.h"
+#include "DirectLink.h"
 #include "KeyboardRouteProtocol.h"
 #include "LifecycleDiagnostics.h"
 #include "LocalInputMapping.h"
@@ -98,6 +99,46 @@ QJsonValue number(std::uint64_t value)
 {
   return QJsonValue(static_cast<qint64>(value));
 }
+QJsonObject wiredVideoReport(const MediaMetrics &metrics, std::optional<quint32> tcpRoundTripUs)
+{
+  QJsonObject details{
+      {"received", number(metrics.received)},
+      {"painted", number(metrics.painted)},
+      {"hardwareDecoded", number(metrics.hardwareDecoded)},
+      {"replacedBeforePaint", number(metrics.replacedBeforePaint)},
+      {"overflows", number(metrics.overflows)},
+      {"decodeErrors", number(metrics.decodeErrors)},
+      {"maxDecodeWorkMs", double(metrics.maxDecodeWorkNs) / 1e6}
+  };
+  if (tcpRoundTripUs)
+    details.insert("tcpSmoothedRttMs", double(*tcpRoundTripUs) / 1000.);
+  if (metrics.paintedPixelWidth && metrics.paintedPixelHeight) {
+    details.insert("pixelWidth", metrics.paintedPixelWidth);
+    details.insert("pixelHeight", metrics.paintedPixelHeight);
+  }
+  if (const auto p95 = metrics.percentileUpperNs(95))
+    details.insert("receiveToQtPaintP95UpperMs", double(*p95) / 1e6);
+  return details;
+}
+void observeWiredVideo(Viewer *viewer, QPointer<Channel> connection)
+{
+  if (!viewer->enableMediaMetrics())
+    return;
+  // The timer dies with this viewer and never samples a replacement channel.
+  // Neither of these independent timings measures end-to-end delay.
+  auto *timer = new QTimer(viewer);
+  QObject::connect(timer, &QTimer::timeout, viewer, [viewer, connection, last = std::uint64_t{}]() mutable {
+    const auto metrics = viewer->mediaMetrics();
+    if (!metrics || metrics->received == last || !connection || !connection->authenticated())
+      return;
+    last = metrics->received;
+    lifecycleDiagnostic(
+        "Viewer", "wired.video", "active", "Wired media connection and cumulative viewer timings",
+        wiredVideoReport(*metrics, connection->tcpRoundTripUs())
+    );
+  });
+  timer->start(5000);
+}
 constexpr qsizetype maxCatalogWindows = 512;
 QString displayTitle(QString title)
 {
@@ -149,7 +190,7 @@ class Bridge final : public QWidget
 public:
   Bridge(
       bool hosting, Identity identity, QByteArray pin, QString journal, int screen, std::uint32_t initialWindow,
-      bool holding, bool clipboardText = false, unsigned captureRate = defaultCaptureRate
+      bool holding, bool clipboardText = false, unsigned captureRate = defaultCaptureRate, bool retina = false
   )
       : m_hosting(hosting),
         m_clipboardPolicy(clipboardText),
@@ -159,6 +200,7 @@ public:
         m_initialWindow(initialWindow)
   {
     require(validCaptureRate(captureRate), "Capture frame rate must be 30 or 60");
+    require(!retina || (hosting && holding), "Retina capture requires a Mac host and --holding-display");
     setWindowTitle(hosting ? "Deskflow Window Share — Mac host" : "Deskflow Window Share — viewer");
     auto *layout = new QVBoxLayout(this);
     auto *explanation = new QLabel(
@@ -224,7 +266,7 @@ public:
     if (m_hosting) {
       m_native = std::make_unique<NativeHost>(std::move(journal));
       m_native->setHoldingDisplayEnabled(holding);
-      require(m_native->setCaptureFrameRate(captureRate), "Cannot configure native capture frame rate");
+      require(m_native->setCaptureSettings({captureRate, retina}), "Cannot configure native capture settings");
       m_native->onError = [this](QString error) {
         status(error);
         send(MessageType::Error, {{"message", error.left(2048)}});
@@ -1281,12 +1323,13 @@ public:
     status(QString("Listening on %1:%2; awaiting approved peer").arg(address.toString()).arg(m_listener.serverPort()));
     return true;
   }
-  void connectTo(const QString &host, quint16 port)
+  void connectTo(const QString &host, quint16 port, const QHostAddress &source = {})
   {
     if (m_hosting || m_channel || m_cleaning || m_shuttingDown)
       return;
     m_connectHost = host;
     m_connectPort = port;
+    m_connectSource = source;
     retryConnection();
   }
 
@@ -1700,7 +1743,7 @@ private:
     try {
       prepareChannel();
       status("Connecting to approved Mac host…");
-      m_channel->connectTo(m_connectHost, m_connectPort);
+      m_channel->connectTo(m_connectHost, m_connectPort, m_connectSource);
     } catch (const std::exception &error) {
       m_reconnectEnabled = false;
       status("Cannot connect: " + QString::fromUtf8(error.what()));
@@ -2165,6 +2208,8 @@ private:
       }
       auto ownedViewer = std::make_unique<Viewer>(packet.session, packet.epoch, metadata);
       auto *viewer = ownedViewer.get();
+      if (!m_connectSource.isNull())
+        observeWiredVideo(viewer, m_channel);
       if (family)
         viewer->attachFamilyParent(familyParent);
       viewer->setMediaRecoveryEnabled(m_mediaRecoveryCapable);
@@ -2529,6 +2574,7 @@ private:
   std::optional<KeyboardAttempt> m_keyboardRoute;
   std::optional<KeyboardRouteBinding> m_retiredKeyboardRoute;
   QString m_connectHost, m_disconnectReason;
+  QHostAddress m_connectSource;
   quint16 m_connectPort = 0;
   std::uint64_t m_connectionGeneration = 0;
   std::size_t m_retryStep = 0;
@@ -2687,12 +2733,14 @@ int main(int argc, char **argv)
         {{"session-controls", "Open persistent pairing and Start/Stop controls without starting input."},
          {"enable-seamless", "Explicitly enable experimental window sharing."},
          {"holding-display", "Enable the experimental private virtual holding display on the Mac."},
+         {"retina", "Use a 2x holding display and higher H.264 bitrate on the Mac host."},
          {"share-clipboard-text",
           "Share new plain-text clipboard changes only for the focused exported window; both peers must opt in."},
          {"capture-fps", "Mac host foreground capture rate, 30 or 60; viewers do not override their peer.", "fps",
           "30"},
          {"listen", "Listen on this Mac interface address.", "address"},
          {"connect", "Connect to the approved Mac host.", "host"},
+         {"source-address", "Bind the viewer to the local wired IPv4 address.", "address"},
          {"port", "Separate TLS control/media port.", "port", "24810"},
          {"identity", "Private identity directory.", "directory",
           QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/identity"},
@@ -2813,6 +2861,15 @@ int main(int argc, char **argv)
       return 0;
     }
     const bool hosting = parser.isSet("listen");
+    QHostAddress sourceAddress;
+    if (parser.isSet("source-address")) {
+      const auto source = parser.value("source-address");
+      require(
+          !hosting && parser.values("source-address").size() == 1 && validDirectLink(source, parser.value("connect")),
+          "Use --source-address once with distinct local and remote unicast IPv4 addresses"
+      );
+      sourceAddress = QHostAddress(source);
+    }
     require(
         parser.isSet("recover") || (parser.isSet("enable-seamless") && hosting != parser.isSet("connect")),
         "Use --enable-seamless and exactly one of --listen ADDRESS or --connect HOST. See --help."
@@ -2872,7 +2929,7 @@ int main(int argc, char **argv)
     Bridge bridge(
         hosting, Identity::load(parser.value("identity")), parseFingerprint(parser.value("peer-pin")),
         parser.value("journal"), screen, window, parser.isSet("holding-display"), parser.isSet("share-clipboard-text"),
-        captureRate
+        captureRate, parser.isSet("retina")
     );
     configureApplicationLifetime(app, bridge, [&shutdown] { shutdown.request(); });
     shutdown.attach(bridge);
@@ -3102,7 +3159,7 @@ int main(int argc, char **argv)
       if (!bridge.listen(address, static_cast<quint16>(port)))
         return 1;
     } else
-      bridge.connectTo(parser.value("connect"), static_cast<quint16>(port));
+      bridge.connectTo(parser.value("connect"), static_cast<quint16>(port), sourceAddress);
     if (shutdown.requested())
       return 0;
     if (!parser.isSet("headless"))

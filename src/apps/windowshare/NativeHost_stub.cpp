@@ -33,13 +33,13 @@ void NativeHost::setWindowFamiliesEnabled(bool)
 void NativeHost::prepareWindowDragDisplay()
 {
 }
-bool NativeHost::setCaptureFrameRate(unsigned)
+bool NativeHost::setCaptureSettings(CaptureSettings)
 {
   return false;
 }
-unsigned NativeHost::captureFrameRate() const
+CaptureSettings NativeHost::captureSettings() const
 {
-  return 0;
+  return {};
 }
 void NativeHost::refresh()
 {

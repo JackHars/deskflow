@@ -5,6 +5,8 @@
 #include "SessionControls.h"
 
 #include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
@@ -99,8 +101,24 @@ elif operation=='update':
  if value['paired']:
   value['options'].update(macAddress=sys.argv[sys.argv.index('--mac-address')+1],screen=int(sys.argv[sys.argv.index('--screen')+1]),clipboardText='--clipboard-text' in sys.argv)
  (root/'profile.json').write_text(json.dumps(value));(root/'requires-update').unlink(missing_ok=True);print('{}')
+elif operation=='cable-ports':
+ assert '--control-stdin' not in sys.argv and '--wired' not in sys.argv
+ port={'interface':'fixture1','local':'10.77.2.1','prefix':30,'peer':'10.77.2.2'}
+ if json.loads((root/'profile.json').read_text())['role']=='ubuntu':
+  port={'interface':'thunderbolt0','local':'192.168.77.9','prefix':24}
+ count=0 if (root/'disconnected').exists() else (2 if (root/'multiple').exists() else 1)
+ print(json.dumps({'ports':[port]*count,'inputStarted':False}))
+elif operation=='check-link':
+ assert '--control-stdin' not in sys.argv and '--wired' in sys.argv
+ if (root/'disconnected').exists():
+  print('Window sharing: No direct cable route');sys.exit(1)
+ index=sys.argv.index('--wired')
+ local,peer=sys.argv[index+1:index+3]
+ if json.loads((root/'profile.json').read_text())['role']=='ubuntu':local,peer=peer,local
+ print(json.dumps({'wired':{'interface':'fixture1','local':local,'peer':peer,'reportedMbps':1000},'inputStarted':False}))
 elif operation=='run':
  assert '--control-stdin' in sys.argv
+ (root/'launch-arguments').write_text(' '.join(sys.argv[2:]))
  if (root/'reject-run').exists():
   print('Window sharing: Stop the regular Deskflow connection before starting window sharing');sys.exit(1)
  (root/'started').write_text('explicit-start')
@@ -141,6 +159,68 @@ void lifecycle(const QString &screenshot)
   if (!screenshot.isEmpty())
     check(window.grab().save(screenshot), "save offscreen controls preview");
 
+  auto *network = child<QComboBox>(window, "sessionConnection");
+  auto *mac = child<QLineEdit>(window, "wiredMacAddress");
+  auto *ubuntu = child<QLineEdit>(window, "wiredUbuntuAddress");
+  auto *retina = child<QCheckBox>(window, "retinaCapture");
+  auto *testCable = child<QPushButton>(window, "checkLink");
+  auto *find = child<QPushButton>(window, "findCablePort");
+  check(network->currentIndex() == 0 && !testCable->isVisible(), "saved network must remain the default");
+  network->setCurrentIndex(1);
+  check(testCable->isVisible() && retina->isVisible() && retina->isChecked(), "wired Mac defaults to Retina");
+  ubuntu->setText(mac->text());
+  check(!testCable->isEnabled() && !start->isEnabled(), "equal endpoints must not start");
+  write(root + "/disconnected", "fixture");
+  find->click();
+  until([&] { return status->text() == "No active cable address"; });
+  check(mac->text() == ubuntu->text() && !start->isEnabled(), "missing cable changed the entries");
+  check(QFile::remove(root + "/disconnected"), "clear missing port");
+  write(root + "/multiple", "fixture");
+  find->click();
+  until([&] { return status->text() == "Multiple cable addresses"; });
+  check(mac->text() == ubuntu->text() && !start->isEnabled(), "ambiguous port changed the entries");
+  check(QFile::remove(root + "/multiple"), "clear extra port");
+  find->click();
+  until([&] { return status->text() == "Cable address found"; });
+  check(
+      mac->text() == "10.77.2.1" && ubuntu->text() == "10.77.2.2" && !QFileInfo::exists(root + "/started"),
+      "point-to-point address suggestion did not fill both fields safely"
+  );
+  write(root + "/disconnected", "fixture");
+  testCable->click();
+  until([&] { return status->text() == "Cable unavailable"; });
+  check(!QFileInfo::exists(root + "/started"), "failed preflight started input");
+  check(QFile::remove(root + "/disconnected"), "clear disconnected fixture");
+  testCable->click();
+  until([&] { return status->text() == "Cable route verified"; });
+  check(
+      child<QLabel>(window, "linkDetail")->text().contains("fixture1 (1000 Mbit/s)") &&
+          !QFileInfo::exists(root + "/started"),
+      "diagnostic must report only local route readiness"
+  );
+  if (!screenshot.isEmpty())
+    check(window.grab().save(screenshot + ".wired.png"), "save offscreen wired controls");
+  for (const bool high : {true, false}) {
+    retina->setChecked(high);
+    start->click();
+    until([&] { return status->text() == "Session started"; });
+    check(!network->isEnabled() && !testCable->isEnabled(), "live cable session must not switch routes");
+    QFile launch(root + "/launch-arguments");
+    check(launch.open(QIODevice::ReadOnly), "missing wired launch arguments");
+    const auto args = launch.readAll();
+    check(
+        args.contains("--wired 10.77.2.1 10.77.2.2") && args.contains("--standard-video") == !high,
+        "wired quality choice or addresses changed"
+    );
+    start->click();
+    until([&] { return status->text() == "Sharing stopped"; });
+    check(QFile::remove(root + "/started") && QFile::remove(root + "/stopped"), "clear owned wired receipts");
+  }
+  network->setCurrentIndex(0);
+  check(
+      !testCable->isVisible() && child<QLineEdit>(window, "macAddress")->text() == "192.168.1.101",
+      "returning to saved network must preserve the setup address"
+  );
   child<QPushButton>(window, "toggleSetup")->click();
   child<QLineEdit>(window, "macAddress")->setText("192.168.1.102");
   check(!start->isEnabled(), "unsaved connection changes cannot start with stale options");
@@ -165,6 +245,8 @@ void lifecycle(const QString &screenshot)
   start->click();
   until([&] { return status->text() == "Session started"; });
   check(start->text() == "Stop sharing", "live session exposes Stop");
+  QFile launch(root + "/launch-arguments");
+  check(launch.open(QIODevice::ReadOnly) && !launch.readAll().contains("--wired"), "Wi-Fi retained a wired override");
   start->click();
   until([&] { return status->text() == "Sharing stopped"; });
   check(QFileInfo::exists(root + "/stopped"), "Stop closes the owned lifetime pipe");
@@ -255,6 +337,20 @@ void ubuntuSupport(const QString &screenshot)
   refresh->click();
   until([&] { return start->isEnabled(); });
   check(!QFileInfo::exists(root + "/started"), "readiness never starts input");
+  auto *network = child<QComboBox>(window, "sessionConnection");
+  network->setCurrentIndex(1);
+  check(!child<QCheckBox>(window, "retinaCapture")->isVisible(), "only the Mac selects video quality");
+  child<QPushButton>(window, "findCablePort")->click();
+  until([&] { return status->text() == "Cable address found"; });
+  check(
+      child<QLineEdit>(window, "wiredUbuntuAddress")->text() == "192.168.77.9" &&
+          child<QLineEdit>(window, "wiredMacAddress")->text() == "192.168.77.1",
+      "Ubuntu must update only its own address on a larger network"
+  );
+  child<QPushButton>(window, "checkLink")->click();
+  until([&] { return status->text() == "Cable route verified"; });
+  check(!QFileInfo::exists(root + "/started"), "Ubuntu cable check starts no session");
+  network->setCurrentIndex(0);
   write(
       root + "/support.json",
       R"({"ready":false,"code":"restart-needed","action":"","detail":"Sign out and back in","inputStarted":false})"

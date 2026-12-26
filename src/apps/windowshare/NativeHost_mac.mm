@@ -23,6 +23,7 @@
 #include "NativeSurfaceInventory.h"
 #include "NativeTitlebarGeometry.h"
 #include "NativeTitlebarObservation.h"
+#include "NativeVideoEncoder_mac.h"
 #include "NativeWindowIdentity_mac.h"
 #include "NativeWindowState_mac.h"
 #include "WindowDragDiagnostics.h"
@@ -67,8 +68,7 @@
 
 namespace deskflow::windowshare::native {
 constexpr int maxSessions = 16;
-constexpr int maxEncodedDimension = 4096;
-constexpr std::size_t maxAccessUnit = maxPayload - 8; // wire geometry prefix
+constexpr int maxEncodedDimension = CaptureSettings::maxDimension;
 constexpr qint64 maxJournalBytes = 1024 * 1024;
 constexpr qint64 prepareTimeoutMs = 15000;
 constexpr qint64 frameTimeoutMs = 30000;
@@ -1227,6 +1227,7 @@ struct Capture final : std::enable_shared_from_this<Capture>
   std::atomic<std::uint64_t> configurationGeneration{1};
   std::atomic<int> expectedWidth{0}, expectedHeight{0};
   std::atomic<unsigned> frameRate{defaultCaptureRate};
+  CaptureSettings settings; // Published before the capture queue starts.
   std::atomic<unsigned> inFlight{0};
   std::atomic<qint64> lastSample{0};
   VTCompressionSessionRef encoder = nullptr; // used on the capture serial queue
@@ -1234,6 +1235,8 @@ struct Capture final : std::enable_shared_from_this<Capture>
   std::uint64_t lastImageGeometry = 0; // capture serial queue only
   int encodedWidth = 0, encodedHeight = 0;
   unsigned encodedFrameRate = 0;
+  bool lowLatency = false;
+  CMTime lastKeyframeRequest = kCMTimeInvalid;
   std::atomic<bool> hardware{false};
   CaptureTimeline timeline;
   dispatch_queue_t queue = dispatch_queue_create("org.deskflow.windowshare.capture", DISPATCH_QUEUE_SERIAL);
@@ -1375,79 +1378,21 @@ void encoded(void *reference, void *frameReference, OSStatus status, VTEncodeInf
     capture->forceKeyframe = true;
     return;
   }
-  bool keyframe = true;
-  auto attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
-  if (attachments && CFArrayGetCount(attachments)) {
-    auto first = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(attachments, 0));
-    keyframe = !CFDictionaryContainsKey(first, kCMSampleAttachmentKey_NotSync) ||
-               CFDictionaryGetValue(first, kCMSampleAttachmentKey_NotSync) == kCFBooleanFalse;
-  }
-  auto format = CMSampleBufferGetFormatDescription(sample);
-  int lengthSize = 0;
-  size_t parameterCount = 0, parameterSize = 0;
-  const std::uint8_t *parameter = nullptr;
-  if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-          format, 0, &parameter, &parameterSize, &parameterCount, &lengthSize
-      ) != noErr ||
-      lengthSize < 1 || lengthSize > 4 || parameterCount > 32) {
-    capture->fail("VideoToolbox returned invalid H.264 parameters");
-    return;
-  }
+  bool keyframe = false;
   QByteArray output;
-  constexpr char startCode[] = {0, 0, 0, 1};
-  if (keyframe) {
-    for (size_t index = 0; index < parameterCount; ++index) {
-      if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-              format, index, &parameter, &parameterSize, nullptr, nullptr
-          ) != noErr ||
-          parameterSize > maxAccessUnit)
-        return;
-      output.append(startCode, 4);
-      output.append(reinterpret_cast<const char *>(parameter), qsizetype(parameterSize));
-    }
-  }
-  auto block = CMSampleBufferGetDataBuffer(sample);
-  if (!block)
+  const auto error = annexB(sample, output, keyframe);
+  if (!error.isEmpty()) {
+    capture->fail(error);
     return;
-  const auto size = CMBlockBufferGetDataLength(block);
-  if (size == 0 || size > maxAccessUnit) {
-    capture->fail("Encoded window frame exceeds protocol limit");
-    return;
-  }
-  QByteArray avcc(qsizetype(size), Qt::Uninitialized);
-  if (CMBlockBufferCopyDataBytes(block, 0, size, avcc.data()) != noErr)
-    return;
-  size_t offset = 0;
-  while (offset < size) {
-    if (size - offset < unsigned(lengthSize)) {
-      capture->fail("Truncated H.264 NAL header");
-      return;
-    }
-    std::uint32_t length = 0;
-    for (int byte = 0; byte < lengthSize; ++byte)
-      length = (length << 8) | std::uint8_t(avcc[qsizetype(offset++)]);
-    if (length == 0 || length > size - offset || std::size_t(output.size()) + 4 + length > maxAccessUnit) {
-      capture->fail("Invalid H.264 NAL size");
-      return;
-    }
-    output.append(startCode, 4);
-    output.append(avcc.constData() + offset, length);
-    offset += length;
   }
   capture->deliver(std::move(output), keyframe, submitted->geometry, submitted->generation);
 }
 
 bool configureEncoderRate(const std::shared_ptr<Capture> &capture, unsigned rate)
 {
-  const auto expected = @(rate), keyframeInterval = @(rate * 2);
-  const auto result = VTSessionSetProperty(
-      capture->encoder, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef)expected
-  );
-  const auto keyframes = VTSessionSetProperty(
-      capture->encoder, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)keyframeInterval
-  );
-  if (result != noErr || keyframes != noErr) {
-    capture->fail(QString("Cannot configure H.264 frame rate (%1/%2)").arg(result).arg(keyframes));
+  const auto status = setEncoderRate(capture->encoder, rate);
+  if (status != noErr) {
+    capture->fail(QString("Cannot configure H.264 frame rate (%1)").arg(status));
     return false;
   }
   capture->encodedFrameRate = rate;
@@ -1464,38 +1409,26 @@ bool makeEncoder(const std::shared_ptr<Capture> &capture, int width, int height,
     CFRelease(capture->encoder);
     capture->encoder = nullptr;
   }
-  NSDictionary *specification =
-      @{(__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder : @YES};
-  auto status = VTCompressionSessionCreate(
-      kCFAllocatorDefault, width, height, kCMVideoCodecType_H264, (__bridge CFDictionaryRef)specification, nullptr,
-      nullptr, encoded, capture.get(), &capture->encoder
-  );
-  if (status != noErr || !capture->encoder) {
-    capture->fail(QString("Cannot create H.264 VideoToolbox encoder (%1)").arg(status));
-    return false;
-  }
-  auto encoder = capture->encoder;
-  VTSessionSetProperty(encoder, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
-  VTSessionSetProperty(encoder, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-  VTSessionSetProperty(encoder, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
-  NSNumber *bitrate = @(std::clamp(width * height * 3, 1000000, 16000000));
-  VTSessionSetProperty(encoder, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)bitrate);
-  if (!configureEncoderRate(capture, rate))
-    return false;
-  VTSessionSetProperty(encoder, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, (__bridge CFNumberRef) @2);
-  CFTypeRef hardware = nullptr;
-  if (VTSessionCopyProperty(
-          encoder, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, nullptr, &hardware
-      ) == noErr &&
-      hardware) {
-    capture->hardware = CFEqual(hardware, kCFBooleanTrue);
-    CFRelease(hardware);
-  }
-  status = VTCompressionSessionPrepareToEncodeFrames(encoder);
+  EncoderMode mode;
+  const auto status =
+      prepareEncoder(capture->encoder, encoded, capture.get(), capture->settings, {width, height}, rate, mode);
   if (status != noErr) {
     capture->fail(QString("Cannot prepare H.264 encoder (%1)").arg(status));
     return false;
   }
+  capture->hardware = mode.hardware;
+  capture->lowLatency = mode.lowLatency;
+  capture->encodedFrameRate = rate;
+  if (capture->settings.retina)
+    lifecycleDiagnostic(
+        "Host", "capture.encoder", "ready", "Prepared Retina H.264 capture",
+        {{"width", width},
+         {"height", height},
+         {"rate", int(rate)},
+         {"targetBitRate", mode.bitRate},
+         {"hardware", mode.hardware},
+         {"lowLatency", mode.lowLatency}}
+    );
   capture->encodedWidth = width;
   capture->encodedHeight = height;
   capture->forceKeyframe = true;
@@ -1562,7 +1495,6 @@ void encodeImage(
       return;
     keyframe = capture->forceKeyframe.exchange(false);
   }
-  NSDictionary *properties = keyframe ? @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame : @YES} : nil;
   const auto timestamp =
       replay ? capture->timeline.replayPresentation(frameRate) : capture->timeline.sourcePresentation(sourceTime);
   if (!timestamp) {
@@ -1570,6 +1502,15 @@ void encodeImage(
       capture->forceKeyframe = true;
     return;
   }
+  // Low-latency rate control may otherwise use an infinite GOP. Preserve
+  // periodic random access even when the encoder ignores interval settings.
+  if (capture->lowLatency &&
+      (!CMTIME_IS_VALID(capture->lastKeyframeRequest) ||
+       CMTimeCompare(CMTimeSubtract(*timestamp, capture->lastKeyframeRequest), CMTimeMake(2, 1)) >= 0))
+    keyframe = true;
+  if (keyframe)
+    capture->lastKeyframeRequest = *timestamp;
+  NSDictionary *properties = keyframe ? @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame : @YES} : nil;
   // Recovery repeats have no new capture duration. Their tiny synthetic PTS
   // only satisfies encoder ordering; real samples retain their own timing.
   const auto duration = replay ? kCMTimeInvalid : CaptureTimeline::duration(sourceDuration, frameRate);
@@ -1583,6 +1524,13 @@ void encodeImage(
     capture->inFlight.fetch_sub(1);
     capture->forceKeyframe = true;
     capture->fail(QString("VideoToolbox rejected window frame (%1)").arg(status));
+  } else if (!capture->hardware) {
+    // Some software encoders ignore MaxFrameDelayCount and hold more
+    // samples than our in-flight limit. The final still may be the only
+    // frame. Drain on the capture queue, never on the UI or input thread.
+    const auto drain = VTCompressionSessionCompleteFrames(capture->encoder, *timestamp);
+    if (drain != noErr)
+      capture->fail(QString("Cannot drain software encoder (%1)").arg(drain));
   }
 }
 
@@ -1927,7 +1875,7 @@ struct NativeHost::Impl
   bool refreshing = false, destroying = false, recovered = false;
   bool holdingEnabled = false;
   bool keepDragDisplay = false;
-  unsigned selectedCaptureRate = defaultCaptureRate;
+  CaptureSettings captureSettings;
   HoldingDisplay holding;
   unsigned callbackDepth = 0;
   std::uint64_t exportGeneration = 0;
@@ -3826,15 +3774,13 @@ struct NativeHost::Impl
       auto filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:e.shareable];
       scale = std::clamp(double(filter.pointPixelScale), 1.0, 2.0);
     }
-    const double reduction = std::min(
-        1.0, double(maxEncodedDimension) / std::max(e.session.source.width * scale, e.session.source.height * scale)
-    );
-    e.pixelWidth = std::max(2, int(std::ceil(e.session.source.width * scale * reduction)) & ~1);
-    e.pixelHeight = std::max(2, int(std::ceil(e.session.source.height * scale * reduction)) & ~1);
+    const auto pixels = captureSettings.pixels(e.session.source.width, e.session.source.height, scale, e.moved);
+    e.pixelWidth = pixels.width;
+    e.pixelHeight = pixels.height;
     config.width = e.pixelWidth;
     config.height = e.pixelHeight;
     config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-    config.minimumFrameInterval = CMTimeMake(1, effectiveCaptureRate(selectedCaptureRate, active, e.visible));
+    config.minimumFrameInterval = CMTimeMake(1, effectiveCaptureRate(captureSettings.frameRate, active, e.visible));
     config.queueDepth = 3;
     config.showsCursor = NO;
     config.scalesToFit = YES;
@@ -3842,6 +3788,8 @@ struct NativeHost::Impl
     config.colorSpaceName = kCGColorSpaceSRGB;
     config.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
     if (@available(macOS 14.0, *)) {
+      if (captureSettings.retina)
+        config.captureResolution = SCCaptureResolutionBest;
       config.ignoreShadowsSingleWindow = YES;
       config.ignoreGlobalClipSingleWindow = YES;
       config.preservesAspectRatio = NO;
@@ -4085,7 +4033,8 @@ struct NativeHost::Impl
     e->capture->geometry = e->session.geometry;
     e->capture->expectedWidth = e->pixelWidth;
     e->capture->expectedHeight = e->pixelHeight;
-    e->capture->frameRate = selectedCaptureRate;
+    e->capture->settings = captureSettings;
+    e->capture->frameRate = static_cast<unsigned>(e->configuration.minimumFrameInterval.timescale);
     const auto capture = e->capture;
     const auto makeStream = [capture, shareable = e->shareable, config = e->configuration,
                              delegate = e->delegate](QString &reason) -> SCStream * {
@@ -4391,7 +4340,7 @@ struct NativeHost::Impl
             }
             ready(session, epoch, painted, true); // Revalidate owner, actual frame and paint before placement.
           },
-          4096, 4096
+          captureSettings.holdingMode()
       );
       return;
     }
@@ -5281,7 +5230,8 @@ struct NativeHost::Impl
         return item && value &&
                AXUIElementSetAttributeValue(item->window, kAXSizeAttribute, value.get()) == kAXErrorSuccess;
       };
-      const auto result = resizeHoldingWindow(width, height, access);
+      const auto fitted = captureSettings.holdingResize(width, height);
+      const auto result = resizeHoldingWindow(fitted.width, fitted.height, access);
       if (!alive)
         return;
       if (result.status == HoldingResizeResult::Status::Restore) {
@@ -5888,19 +5838,20 @@ void NativeHost::prepareWindowDragDisplay()
             ready ? QStringLiteral("Verified the empty holding display") : reason
         );
       },
-      4096, 4096
+      m_impl->captureSettings.holdingMode()
   );
 }
-bool NativeHost::setCaptureFrameRate(unsigned framesPerSecond)
+bool NativeHost::setCaptureSettings(CaptureSettings settings)
 {
-  if (QThread::currentThread() != thread() || !validCaptureRate(framesPerSecond) || !m_impl->entries.empty())
+  if (QThread::currentThread() != thread() || !validCaptureRate(settings.frameRate) || !m_impl->entries.empty() ||
+      m_impl->keepDragDisplay || (settings.retina && !m_impl->holdingEnabled))
     return false;
-  m_impl->selectedCaptureRate = framesPerSecond;
+  m_impl->captureSettings = settings;
   return true;
 }
-unsigned NativeHost::captureFrameRate() const
+CaptureSettings NativeHost::captureSettings() const
 {
-  return m_impl->selectedCaptureRate;
+  return m_impl->captureSettings;
 }
 void NativeHost::refresh()
 {

@@ -292,6 +292,8 @@ std::optional<GnomePreparationTarget> Viewer::waylandPreparationTarget() const
 }
 std::optional<GnomePreparationTarget> Viewer::waylandDragTarget() const
 {
+  if (provisionalWindowDrag() && (!m_previewFrame || !m_previewFrame->ready()))
+    return {};
   if (!familyInputAvailable() || m_viewportClosed || !m_connected || m_failed || m_returned || m_waitingRecoveryPaint ||
       m_videoRecovering || m_videoPaused || !m_readySent || m_resizing || isMinimized() || !isVisible() ||
       !m_error.isEmpty() || m_paintedGeometry != m_geometry || !m_paintedWayland || m_paintedClient != size() ||
@@ -979,6 +981,7 @@ void Viewer::receiveFrame(const QByteArray &accessUnit, std::uint64_t geometry)
                 ++self->m_mediaMetrics->decoded;
                 self->m_mediaMetrics->hardwareDecoded += result->hardwareFrame;
                 self->m_mediaMetrics->reusedHardwareTransfers += result->reusedTransferBuffer;
+                self->m_mediaMetrics->reusedConversions += result->reusedConversion;
                 if (self->m_metricImage && self->m_metricImage != self->m_metricPaintedImage)
                   ++self->m_mediaMetrics->replacedBeforePaint;
                 self->m_metricImage = metricSequence;
@@ -1004,6 +1007,7 @@ void Viewer::committed()
   const bool endingPreview = m_windowDrag && !m_committed;
   m_committed = true;
   if (endingPreview) {
+    m_previewFrame.reset();
     const QPointer<Viewer> alive(this);
     setAttribute(Qt::WA_ShowWithoutActivating, false);
     // QWidget::setWindowFlag reparents/hides an existing top-level window.
@@ -1449,8 +1453,12 @@ void Viewer::paintEvent(QPaintEvent *)
                                                )
                                              : std::nullopt)
                                       : associateWaylandWindow(windowHandle(), *wayland);
-    } else if (!wayland)
+      if (provisionalWindowDrag() && m_waylandAssociation)
+        m_previewFrame = std::make_unique<WaylandPreviewFrame>(windowHandle(), *wayland);
+    } else if (!wayland) {
       m_waylandAssociation.reset();
+      m_previewFrame.reset();
+    }
     if (m_paintedGeometry != m_frameGeometry || m_paintedClient != size() || m_paintedImage != m_image.size() ||
         m_paintedVideo != videoRect() || m_paintedDpr != devicePixelRatioF() || m_paintedWayland != wayland) {
       if (m_waylandPaintRevision == UINT64_MAX)
@@ -1496,6 +1504,8 @@ void Viewer::paintEvent(QPaintEvent *)
   if (!m_image.isNull() && m_paintedGeometry == m_geometry && m_connected && !m_failed && !m_returned) {
     if (m_mediaMetrics && m_error.isEmpty() && m_metricImage && m_metricImage != m_metricPaintedImage) {
       m_metricPaintedImage = m_metricImage;
+      m_mediaMetrics->paintedPixelWidth = m_paintedImage.width();
+      m_mediaMetrics->paintedPixelHeight = m_paintedImage.height();
       m_mediaMetrics->paint(
           std::chrono::duration_cast<std::chrono::nanoseconds>(MediaMetrics::Clock::now() - m_metricReceivedAt).count()
       );

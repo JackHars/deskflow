@@ -237,6 +237,21 @@ requires a new paint, an unchanged placement revision and the same native
 window and surface across commit. Its synthetic EI events remain inside that
 owned compositor. Results and exact source/binary hashes are in `TESTING.md`.
 
+For a frameless Mac preview, repeat with `--retina --scale 1`,
+`--retina --scale 1.25` and `--retina --scale 1.3333333333333333`, each
+with a fresh output directory. A 1120×668 video must keep its 560×334
+logical client and have zero top margin. The harness varies Qt UI scaling
+on a fixed 1280×720 virtual monitor and compares the requested anchor and
+bottom edge to GNOME's measured frame. This checks the coordinate conversion.
+It does not change the physical monitor or exercise its real hardware scale.
+
+With `--ultrawide` in place of `--retina`, a 2517×1048-point Mac source
+sends a capped 3840×1598 frame on a private 3440×1440 GNOME monitor. Let
+the production Viewer choose the initial preview size, including its 85%
+limit. After the drop the harness maximizes that same GNOME window. It
+checks the resize request against the native work area at the selected
+scale. No Mac resize or physical pointer event occurs in this fixture.
+
 ## Remaining acceptance
 
 - [x] Ordinary Ubuntu-to-Mac edge return, source pose/focus and remote retirement code.

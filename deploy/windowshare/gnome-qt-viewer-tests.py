@@ -324,7 +324,7 @@ class Driver:
         return reply
 
 
-def start_shell(processes, root, report):
+def start_shell(processes, root, report, *, monitor="1280x720"):
     report["shellVersion"] = processes.run("shell-version", ["gnome-shell", "--version"])
     require(report["shellVersion"].split()[-1].split(".")[0] == "50", "This fixture requires actual GNOME50")
     processes.run("libei-version", ["pkg-config", "--atleast-version=1.5.0", "libei-1.0"])
@@ -345,7 +345,7 @@ def start_shell(processes, root, report):
         ("org.gnome.desktop.screensaver", "lock-enabled", "false"),
     ]:
         processes.run("setting-" + key, ["gsettings", "set", schema, key, value])
-    command = ["gnome-shell", "--wayland", "--headless", "--no-x11", "--virtual-monitor=1280x720",
+    command = ["gnome-shell", "--wayland", "--headless", "--no-x11", f"--virtual-monitor={monitor}",
                "--wayland-display=" + processes.env["WAYLAND_DISPLAY"]]
     report["compositorCommand"] = command
     shell = processes.start("gnome-shell", command)

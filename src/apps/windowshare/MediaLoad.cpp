@@ -4,9 +4,11 @@
  */
 // Synthetic media-only workload using the production TLS channel and Viewer.
 // Always offscreen. No NativeHost, input injection or real source is created.
+#include "CaptureSettings.h"
 #include "Transport.h"
 #include "VideoDecoder.h"
 #include "Viewer.h"
+#include "ViewerFixture.h"
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QCryptographicHash>
@@ -82,6 +84,7 @@ QJsonObject metrics(const MediaMetrics &m)
       {"emptyDecodes", qint64(m.emptyDecodes)},
       {"hardwareDecoded", qint64(m.hardwareDecoded)},
       {"reusedHardwareTransfers", qint64(m.reusedHardwareTransfers)},
+      {"reusedConversions", qint64(m.reusedConversions)},
       {"replacedBeforePaint", qint64(m.replacedBeforePaint)},
       {"overflows", qint64(m.overflows)},
       {"recoveryRequests", qint64(m.recoveryRequests)},
@@ -126,10 +129,12 @@ int main(int argc, char **argv)
   parser.addHelpOption();
   parser.addOptions(
       {{"duration", "Measured workload seconds (2..3660).", "seconds", "3"},
-       {"streams", "Concurrent independent Viewers (2..16).", "count", "4"},
+       {"streams", "Concurrent Viewers (1..16 for steady, 2..16 for mixed).", "count", "4"},
        {"fps", "Offered frames/second/stream (1..60).", "rate", "30"},
        {"scenario", "steady or mixed (decoder burst injection and one hidden stream).", "name", "mixed"},
-       {"frame", "Optional single independent Annex B IDR; default 64x48 test image.", "path"},
+       {"frame", "Optional single independent Annex B IDR. Defaults to a generated test image.", "path"},
+       {"retina", "Paint a full-size Mac window using the wired Retina preset."},
+       {"source-size", "Original Retina window size in points if video hit the UHD cap.", "WIDTHxHEIGHT"},
        {"progress", "Publish warm-up completion and bounded recovery diagnostics on stderr."}}
   );
   if (!parser.parse(arguments)) {
@@ -153,13 +158,16 @@ int main(int argc, char **argv)
     require(QGuiApplication::platformName() == "offscreen", "Offscreen backend is required");
     require(parser.positionalArguments().isEmpty(), "Unexpected positional arguments");
     const auto seconds = bounded(parser, "duration", 2, 3660);
-    const auto streams = bounded(parser, "streams", 2, 16);
     const auto fps = bounded(parser, "fps", 1, 60);
     const auto scenario = parser.value("scenario");
     require(scenario == "steady" || scenario == "mixed", "Unknown media workload scenario");
-    QByteArray frame = QByteArray::fromBase64(
-        "AAAAAWdCwAraEewEQAAAAwBAAAAPI8SJqAAAAAFozg/IAAAAAWWIhDoRigACGPHAAED2OAAIeUnJyddddddddeA="
-    );
+    const auto streams = bounded(parser, "streams", scenario == "steady" ? 1 : 2, 16);
+    const bool retina = parser.isSet("retina");
+    QByteArray frame =
+        retina ? fixture::retinaFrame()
+               : QByteArray::fromBase64(
+                     "AAAAAWdCwAraEewEQAAAAwBAAAAPI8SJqAAAAAFozg/IAAAAAWWIhDoRigACGPHAAED2OAAIeUnJyddddddddeA="
+                 );
     if (parser.isSet("frame")) {
       QFile file(parser.value("frame"));
       const QFileInfo info(file);
@@ -180,10 +188,28 @@ int main(int argc, char **argv)
     VideoDecoder probe(false);
     const auto decoded = probe.decode(frame);
     require(
-        decoded.error.isEmpty() && !decoded.image.isNull() && decoded.image.width() <= 3840 &&
-            decoded.image.height() <= 2160,
-        "Cannot decode workload frame within 3840x2160 limit"
+        decoded.error.isEmpty() && !decoded.image.isNull() &&
+            std::max(decoded.image.width(), decoded.image.height()) <= CaptureSettings::retinaLongEdge &&
+            std::min(decoded.image.width(), decoded.image.height()) <= CaptureSettings::retinaShortEdge,
+        "Cannot decode workload frame within the Retina capture limits"
     );
+    auto logical = retina ? decoded.image.size() / 2 : decoded.image.size();
+    if (parser.isSet("source-size")) {
+      const auto dims = parser.value("source-size").split('x');
+      require(retina && dims.size() == 2, "Use --source-size WIDTHxHEIGHT with --retina");
+      logical = QSize(dims[0].toInt(), dims[1].toInt());
+    }
+    if (retina) {
+      require(
+          logical.width() >= 320 && logical.height() >= 180 && logical.width() <= 4096 && logical.height() <= 4096,
+          "Retina fixture requires a logical window of at least 320x180 and at most 4096x4096"
+      );
+      const auto expected = CaptureSettings{60, true}.pixels(logical.width(), logical.height(), 1, true);
+      require(
+          QSize(expected.width, expected.height) == decoded.image.size(),
+          "Frame dimensions do not match the wired capture preset for this window"
+      );
+    }
     report.insert(
         "plan",
         QJsonObject{
@@ -193,6 +219,9 @@ int main(int argc, char **argv)
             {"scenario", scenario},
             {"width", decoded.image.width()},
             {"height", decoded.image.height()},
+            {"retina", retina},
+            {"sourceWidth", logical.width()},
+            {"sourceHeight", logical.height()},
             {"frameBytes", frame.size()},
             {"frameSha256", QString::fromLatin1(QCryptographicHash::hash(frame, QCryptographicHash::Sha256).toHex())},
             {"latencyBoundary", "receiveFrame-to-completed-Qt-paint"},
@@ -275,11 +304,24 @@ int main(int argc, char **argv)
     require(listener.listen(QHostAddress::LocalHost, 0), "Cannot listen on loopback");
     peer.connectTo("127.0.0.1", listener.serverPort());
     waitFor([&] { return host.authenticated() && peer.authenticated(); }, error);
-    const QJsonObject metadata{
-        {"geometry", 1}, {"width", decoded.image.width()}, {"height", decoded.image.height()}, {"codec", "h264"}
+    QJsonObject metadata{
+        {"geometry", 1},
+        {"width", logical.width()},
+        {"height", logical.height()},
+        {"codec", "h264"},
+        {"pixelWidth", decoded.image.width()},
+        {"pixelHeight", decoded.image.height()}
     };
+    if (retina)
+      fixture::addMacControls(metadata);
     for (int i = 0; i < streams; ++i) {
       auto viewer = std::make_unique<Viewer>(i + 1, 1, metadata);
+      if (retina) {
+        // Exercise full-window compositing instead of the initial thumbnail
+        // constrained by Qt's small default offscreen display.
+        require(viewer->windowFlags().testFlag(Qt::FramelessWindowHint), "Missing Mac window controls");
+        viewer->resize(logical);
+      }
       require(viewer->enableMediaMetrics(), "Cannot establish empty media metrics baseline");
       viewer->setMediaRecoveryEnabled(true);
       viewer->onSend = [&](auto type, const auto &object, auto session, auto epoch) {
@@ -354,6 +396,14 @@ int main(int argc, char **argv)
           return std::all_of(viewers.begin(), viewers.end(), [](const auto &v) { return v->firstFramePainted(); });
         },
         error
+    );
+    const auto &window = *viewers.front();
+    require(!retina || window.size() == logical, "Offscreen viewer did not retain the requested Retina dimensions");
+    report.insert(
+        "viewer",
+        QJsonObject{
+            {"width", window.width()}, {"height", window.height()}, {"devicePixelRatio", window.devicePixelRatioF()}
+        }
     );
     clock.start();
     if (parser.isSet("progress"))
@@ -451,7 +501,8 @@ int main(int argc, char **argv)
               m.retired == m.decoded + m.decodeErrors + m.discardedCompletions + m.emptyDecodes && !m.pendingFrames &&
               !m.pendingBytes && m.peakFrames <= m.frameCapacity && m.peakBytes <= m.byteCapacity && !m.decodeErrors &&
               m.painted > 1 && !m.invalidTimings && m.timedRetirements == m.retired &&
-              m.reusedHardwareTransfers <= m.hardwareDecoded && m.hardwareDecoded <= m.decoded,
+              m.reusedHardwareTransfers <= m.hardwareDecoded && m.hardwareDecoded <= m.decoded &&
+              m.reusedConversions <= m.decoded,
           "Media accounting, capacity, decode or stream progress check failed"
       );
       if (scenario == "steady")

@@ -64,9 +64,125 @@ including on a controls-process crash, requests Stop; a closed pipe detected
 before launch prevents starting Core. The backend owns shutdown and recovery
 records. No ordinary connection is stopped automatically.
 
+## Direct cable over USB-C or Ethernet
+
+**Wi-Fi / saved network** remains the default. **USB-C / Ethernet** uses a
+second, directly connected IP network for both Deskflow input and the shared
+window. You can leave Wi-Fi connected for other traffic. You need a matching
+experimental build on each computer. Update the existing setups with **Use
+this version**. Keep the saved Mac address and pairing files.
+
+### Choose a cable
+
+- For USB-C at both ends, use a Thunderbolt cable between computers that
+  support Thunderbolt networking. The Mac uses
+  [Thunderbolt Bridge](https://support.apple.com/guide/mac-help/ip-thunderbolt-connect-mac-computers-mchld53dd2f5/mac).
+  On Ubuntu check for a network interface such as `thunderbolt0` provided by
+  [thunderbolt-net](https://docs.kernel.org/admin-guide/thunderbolt.html#networking).
+- A USB-C Ethernet adapter on the Mac and an Ethernet cable to the Ubuntu
+  machine's LAN port also work with this mode. A dedicated USB transfer
+  bridge must expose an Ethernet network interface to both operating systems.
+- Ordinary USB host ports cannot make a network just by connecting them
+  with a USB-C data or charging cable. Check the controller and cable
+  capabilities independently. USB-C describes the connector.
+
+### Connect without changing the saved setup
+
+1. Connect the cable. In the controls on both computers select **USB-C /
+   Ethernet** and click **Find address**. It lists no remote hosts and sends
+   no traffic. If there is one active wired address, the controls fill the
+   local field. A /30 or /31 subnet also supplies a suggestion for the other
+   end. Otherwise enter the other computer's address. Use the same Mac and
+   Ubuntu addresses in the same order on both computers.
+2. If the ports have no compatible IPv4 addresses, assign an unused subnet
+   to just those ports in the operating systems' network settings. For
+   example, use `192.168.77.1` on the Mac and `192.168.77.2` on Ubuntu, both
+   with mask `255.255.255.252` (/30). Leave router, gateway and DNS blank.
+   Avoid any range in use on Wi-Fi, a VPN or another adapter. Two existing
+   IPv4 link-local addresses (`169.254.x.x`) on the cable also work when
+   each OS selects the correct port. Deskflow never assigns addresses.
+3. While ordinary Deskflow is still connected, click **Check cable** on
+   both sides. Each result verifies the local address, active wired port,
+   subnet and direct route. When available it shows the link rate reported
+   by the local port. A port can report 1000 Mbit/s even if the application
+   transfers less. This check does not contact the peer or measure throughput.
+4. On the Mac, leave **Retina quality · up to 60 fps** enabled for the
+   sharpest picture. Clear it to compare standard video over the same
+   cable, or if the Mac cannot create a verified 2× display.
+5. Stop ordinary Deskflow on both computers. Start sharing on the Mac
+   and then on Ubuntu as usual. The two controls work without Wi-Fi or SSH.
+   To return to Wi-Fi, stop sharing and select **Wi-Fi / saved network**
+   on both computers before starting again.
+
+The launcher rechecks the route just before starting Core and about every
+two seconds while running. Loss of the chosen port or route requests a
+normal stop and source recovery. There is no automatic Wi-Fi retry. A
+switch may keep carrier active after the peer disconnects, so the normal
+connection watchdogs still apply. Per-session files are private and
+temporary. The same certificates, peer pins, ports, clipboard policy,
+layout, monitor selection and recovery journal apply on both networks.
+
+### Checking live video quality
+
+For a comparison, share the same window at the same size and exercise
+the same scrolling or animation for at least 15 seconds in each mode.
+The Mac's `capture.encoder` diagnostic records the Retina frame size,
+target bitrate and whether VideoToolbox selected hardware and low-latency
+encoding. On Ubuntu, a wired viewer emits a `wired.video` diagnostic on
+stderr every five seconds while it is receiving frames. With the GNOME
+launcher, look in the desktop session's journal if it collects stderr.
+
+| Field | Interpretation |
+| --- | --- |
+| `pixelWidth`, `pixelHeight` | Video pixels from the latest Qt paint. A 560×334-point window can retain its size while carrying 1120×668 pixels. |
+| `tcpSmoothedRttMs` | Linux's smoothed round-trip estimate for the existing authenticated media socket, when available. |
+| `receiveToQtPaintP95UpperMs` | Upper end of the bucket containing the 95th percentile of local frame receipt to completed Qt paint. |
+| `received`, `painted`, `hardwareDecoded`, `overflows` | Cumulative counts for that viewer. A still window only sends changes and recovery frames. |
+
+These records contain no window titles, pixels or input contents. The
+round-trip estimate and local paint time cover different parts of the
+pipeline. Adding them cannot determine input-to-display latency. Capture,
+encoding and actual display refresh still need separate measurements.
+
+### Command-line equivalent
+
+Use the example addresses only if they are assigned to the cable ports.
+Set `APP` and `PACKAGE` as in [Create the endpoints](#create-the-endpoints).
+Run the checks first, while the ordinary connection is still available.
+
+```sh
+# Mac
+python3 "$APP/Contents/Resources/seamless-profile.py" cable-ports --profile "$HOME/DeskflowMac"
+python3 "$APP/Contents/Resources/seamless-profile.py" check-link \
+  --profile "$HOME/DeskflowMac" --wired 192.168.77.1 192.168.77.2
+
+# Ubuntu
+"$PACKAGE/bin/deskflow-seamless-session" cable-ports --profile "$HOME/DeskflowUbuntu"
+"$PACKAGE/bin/deskflow-seamless-session" check-link \
+  --profile "$HOME/DeskflowUbuntu" --wired 192.168.77.1 192.168.77.2
+```
+
+After stopping ordinary Deskflow, use the same order of addresses to start.
+
+```sh
+# Mac
+python3 "$APP/Contents/Resources/seamless-profile.py" run \
+  --profile "$HOME/DeskflowMac" --wired 192.168.77.1 192.168.77.2
+
+# Ubuntu
+"$PACKAGE/bin/deskflow-seamless-session" run \
+  --profile "$HOME/DeskflowUbuntu" --wired 192.168.77.1 192.168.77.2
+```
+
+Use `run --dry-run` with the same arguments to check the launch plan at
+any time before starting. Add `--standard-video` to the wired Mac command
+to use the standard 30 fps preset. Omit both cable options on each computer
+for the saved connection.
+
 ## Requirements
 
-- Python 3.9 or later and OpenSSL on both computers.
+- Python 3.9 or later and OpenSSL on both computers. The optional cable
+  checks use macOS network tools and Ubuntu's `ip` command from `iproute2`.
 - The separate experimental Mac **Core** bundle with the supported signing and
   exact-library policy, including its adjacent `deskflow-windowshare` executable.
   Grant the documented macOS capture and Accessibility permissions to that bundle.

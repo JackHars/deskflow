@@ -10,6 +10,10 @@ access, change system Qt, or install/enable the experimental GNOME extension.
 Only explicitly selected source-build binaries are packaged. The GNOME provider
 is included as disabled source under `share/deskflow-seamless-experimental`.
 
+The optional [direct cable mode](seamless-profile.md#direct-cable-over-usb-c-or-ethernet)
+requires the `ip` tool from `iproute2`. The package leaves the system's
+network settings alone.
+
 ## Generate and verify
 
 Build `deskflow-windowshare` (standalone `WINDOWSHARE_APP=ON`) and the real

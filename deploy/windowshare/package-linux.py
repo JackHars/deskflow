@@ -116,6 +116,7 @@ def package_files(viewer: Path, core: Path, source: Path, source_sha: str) -> di
         "requirements": [
             "Python 3.9 or newer for persistent session setup and launch",
             "Ubuntu system Python with python3-gi for GNOME support setup and readiness",
+            "iproute2 for optional direct Thunderbolt or Ethernet sessions",
             "Linux x86_64 or matching build architecture and ABI",
             "runtime Qt version matching compiled Qt Wayland private APIs",
             "the build's FFmpeg, XCB/Wayland and GIO dependencies, and libei >= 1.5.0",

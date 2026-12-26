@@ -9,6 +9,7 @@
 #include <QWidget>
 
 class QCheckBox;
+class QComboBox;
 class QGroupBox;
 class QLabel;
 class QLineEdit;
@@ -46,6 +47,9 @@ private:
   void stop();
   void message(const QString &title, const QString &detail);
   QStringList profileArguments() const;
+  QStringList wiredArguments() const;
+  void refreshConnection();
+  void suggestCable(const QJsonObject &result);
   bool hasSetupChanges() const;
 
   SessionControlTools m_tools;
@@ -57,6 +61,12 @@ private:
   QLineEdit *m_directory, *m_name, *m_address, *m_peerFile;
   QSpinBox *m_screen;
   QCheckBox *m_clipboard;
+  QComboBox *m_connection;
+  QGroupBox *m_wiredPanel;
+  QLineEdit *m_wiredMac, *m_wiredUbuntu;
+  QPushButton *m_findPort, *m_checkLink;
+  QCheckBox *m_retina;
+  QLabel *m_linkDetail;
   QLabel *m_title, *m_detail, *m_pairSummary;
   QGroupBox *m_setupPanel, *m_pairingPanel;
   QPushButton *m_setupToggle;

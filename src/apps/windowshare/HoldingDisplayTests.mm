@@ -385,6 +385,32 @@ void resizeTransactions()
     check(f.calls.empty(), "oversized request cannot journal, move or resize a native window");
   }
   {
+    const CaptureSettings wired{60, true};
+    const auto fit = wired.holdingResize(3440, 1408);
+    check(
+        fit == CaptureSize{2880, 1179} && wired.holdingResize(2580, 1056) == CaptureSize{2580, 1056} &&
+            wired.holdingResize(2160, 3840) == CaptureSize{1013, 1800} &&
+            CaptureSettings{}.holdingResize(3440, 1408) == CaptureSize{3440, 1408},
+        "Only oversized Retina clients should reduce the logical source"
+    );
+    Fixture f;
+    f.display->bounds = {2200, -600, 2880, 1800};
+    f.window = WindowRect{4580, 700, 500, 500};
+    const auto result = f.run(fit.width, fit.height);
+    check(
+        result.status == Status::Applied && f.calls == std::vector<std::string>{"journal", "move", "resize"} &&
+            result.actual.x == 2200 && result.actual.y == 21 &&
+            wired.pixels(result.actual.width, result.actual.height, 1, true) == CaptureSize{3840, 1572},
+        "Ultrawide maximize must fit before moving while preserving video detail"
+    );
+    f.calls.clear();
+    const auto thin = wired.holdingResize(8192, 64);
+    check(
+        f.run(thin.width, thin.height).status == Status::Refused && f.calls.empty(),
+        "A fitted size below the native minimum cannot mutate a window"
+    );
+  }
+  {
     Fixture f;
     const auto result = f.run(4096, 4096);
     check(result.status == Status::Applied, "full holding-display size is accepted");
@@ -555,7 +581,10 @@ bool drainUntilRestored(const std::vector<Display> &before, CGDirectDisplayID or
   return sameLayout(before, originalMain);
 }
 
-void creationCycle(HoldingDisplay &display, const std::vector<Display> &before, CGDirectDisplayID originalMain)
+void creationCycle(
+    HoldingDisplay &display, const std::vector<Display> &before, CGDirectDisplayID originalMain,
+    deskflow::windowshare::HoldingDisplayMode mode
+)
 {
   printLayout("Before manual creation", before, originalMain);
   // A standalone command-line test needs the same reconfiguration notification
@@ -579,7 +608,7 @@ void creationCycle(HoldingDisplay &display, const std::vector<Display> &before, 
   CGDirectDisplayID createdId = 0;
   deskflow::windowshare::Rect destination;
   @autoreleasepool {
-    created = display.create(&reason, 1920, 1080);
+    created = display.create(&reason, mode);
     if (created) {
       try {
         check(display.available(), "created holding display must remain available");
@@ -593,10 +622,17 @@ void creationCycle(HoldingDisplay &display, const std::vector<Display> &before, 
             "created display must carry all three Deskflow identity markers"
         );
         check(
-            destination.valid() && destination.width == 1920 && destination.height == 1080,
-            "created holding display must have verified 1920x1080 bounds"
+            destination.valid() && destination.width == mode.width && destination.height == mode.height,
+            "created holding display must match its requested logical bounds"
         );
         const auto current = displays();
+        const auto added =
+            std::find_if(current.begin(), current.end(), [&](const Display &item) { return item.id == createdId; });
+        check(
+            added != current.end() && added->pixelWidth == mode.width * mode.scale &&
+                added->pixelHeight == mode.height * mode.scale,
+            "holding display must expose the requested physical backing pixels"
+        );
         check(
             current.size() == before.size() + 1 && CGMainDisplayID() == originalMain,
             "creation must add exactly one display without changing main display"
@@ -668,7 +704,7 @@ int crashTestOwner()
   QTimer::singleShot(20000, application, &QCoreApplication::quit);
   HoldingDisplay display;
   QString reason;
-  if (!display.create(&reason, 1920, 1080)) {
+  if (!display.create(&reason)) {
     std::cerr << reason.toStdString() << '\n';
     return 1;
   }
@@ -771,12 +807,14 @@ void crashCleanupCycle(const std::vector<Display> &before, CGDirectDisplayID ori
 int run(int argc, char **argv)
 {
   const bool createAndDestroy = argc == 2 && std::string_view(argv[1]) == "--create-and-destroy";
+  const bool retina = argc == 2 && std::string_view(argv[1]) == "--retina-create-and-destroy";
   const bool crashCleanup = argc == 2 && std::string_view(argv[1]) == "--crash-owner-cleanup";
   if (argc == 2 && std::string_view(argv[1]) == "--crash-test-owner") {
     return crashTestOwner();
   }
-  if (argc != 1 && !createAndDestroy && !crashCleanup) {
-    std::cerr << "Usage: holding-display-tests [--create-and-destroy | --crash-owner-cleanup]\n";
+  if (argc != 1 && !createAndDestroy && !retina && !crashCleanup) {
+    std::cerr << "Usage: holding-display-tests [--create-and-destroy | --retina-create-and-destroy | "
+                 "--crash-owner-cleanup]\n";
     return 2;
   }
   try {
@@ -805,10 +843,18 @@ int run(int argc, char **argv)
           {1921, 1080},
           {1920, 1081}}) {
       check(
-          !display.create(&reason, dimensions[0], dimensions[1]) && !reason.isEmpty(),
+          !display.create(&reason, {dimensions[0], dimensions[1]}) && !reason.isEmpty(),
           "invalid dimensions rejected before display creation"
       );
       check(!display.available() && display.displayId() == 0, "rejection leaves source-visible fallback");
+    }
+    for (const auto mode : {
+             deskflow::windowshare::HoldingDisplayMode{1920, 1080, 0}, {1920, 1080, 3}, {4098, 1080, 2}, {1920, 4098, 2}
+         }) {
+      check(
+          !display.create(&reason, mode) && !reason.isEmpty() && !display.available(),
+          "invalid backing mode must fail before display creation"
+      );
     }
     display.shutdown();
     display.shutdown();
@@ -818,8 +864,10 @@ int run(int argc, char **argv)
     if (!supported) {
       std::cout << supportReason.toStdString() << '\n';
     }
-    if (createAndDestroy) {
-      creationCycle(display, before, mainBefore);
+    if (createAndDestroy || retina) {
+      const auto mode = retina ? deskflow::windowshare::CaptureSettings{60, true}.holdingMode()
+                               : deskflow::windowshare::HoldingDisplayMode{};
+      creationCycle(display, before, mainBefore, mode);
     } else if (crashCleanup) {
       crashCleanupCycle(before, mainBefore);
     }

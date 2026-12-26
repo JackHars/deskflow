@@ -77,20 +77,15 @@ void Viewer::paintWindowFrame(QPainter &painter)
 {
   const auto video = videoRect();
   painter.save();
-  painter.setRenderHint(QPainter::Antialiasing);
   painter.translate(video.topLeft());
   painter.scale(video.width() / m_source.width(), video.height() / m_source.height());
   const QRectF source(QPointF(), m_source);
-  QPainterPath outline;
-  // On macOS 26 a unified toolbar expands the corner curve to the
-  // stoplights' center line. The video has no alpha outside that curve.
-  // Preserve the smaller, fixed corners of older AppKit windows.
-  int radius = m_macFrame->radius;
-  if (radius >= 16 && m_macFrame->title)
-    radius = qBound(radius, m_macFrame->height() / 2, 32);
-  outline.addRoundedRect(source, radius, radius);
-  painter.setClipPath(outline);
+  // Preserve the accelerated rectangular scaling path for the entire RGB
+  // frame. Only the narrow area outside the corners needs antialiasing.
+  painter.setCompositionMode(QPainter::CompositionMode_Source);
   painter.drawImage(source, m_image);
+  painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+  painter.setRenderHint(QPainter::Antialiasing);
   if (!m_macButtons.isNull() && m_frameGeometry == m_geometry) {
     // Extend just the adjacent vertical slice of the live title bar. Its
     // current tint, gradient and appearance follow the Mac on every frame.
@@ -114,6 +109,17 @@ void Viewer::paintWindowFrame(QPainter &painter)
       }
     }
   }
+  // On macOS 26 a unified toolbar expands the corner curve to the
+  // stoplights' center line. The video has no alpha outside that curve.
+  // Preserve the smaller, fixed corners of older AppKit windows.
+  int radius = m_macFrame->radius;
+  if (radius >= 16 && m_macFrame->title)
+    radius = qBound(radius, m_macFrame->height() / 2, 32);
+  QPainterPath outside;
+  outside.addRect(source.adjusted(-1, -1, 1, 1));
+  outside.addRoundedRect(source, radius, radius);
+  painter.setCompositionMode(QPainter::CompositionMode_Clear);
+  painter.fillPath(outside, Qt::black);
   painter.restore();
 }
 

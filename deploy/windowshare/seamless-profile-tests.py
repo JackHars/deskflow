@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 """Profile/configuration and owned-process lifecycle checks; no desktop capture."""
 import configparser
+import contextlib
 import importlib.util
 import json
 import logging
@@ -22,6 +23,121 @@ spec = importlib.util.spec_from_file_location('seamless_profile', Path(__file__)
 profile = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(profile)
 real_mac_permissions = profile.mac_permissions
+WIRED = ('192.168.77.1', '192.168.77.2')
+
+
+class CableRoutes(unittest.TestCase):
+    def test_explicit_numeric_private_ipv4_only(self):
+        for pair in (WIRED, ('169.254.21.2', '169.254.21.5'), ('10.13.1.2', '10.13.1.3')):
+            self.assertEqual(profile.wired_addresses(pair), pair)
+        for bad in (WIRED[0], 0, 'localhost', '192.168.77.02', '192.168.77.2\n', '192.168.77.2/30', '::1', '0.0.0.0',
+                    '127.0.0.1', '224.0.0.1', '8.8.8.8', '169.254.1.2', '1.2.3.4; true'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                profile.wired_addresses((WIRED[0], bad))
+        for peer in ('192.168.77.0', '192.168.77.3', '192.168.77.5'):
+            with self.assertRaises(ValueError):
+                profile.on_link(WIRED[0], peer, 30)
+
+    def test_mac_requires_active_direct_hardware_port(self):
+        def inspect(device='bridge0', label='Thunderbolt Bridge', flags='UP,HOST,DONE', state='active',
+                    medium='<unknown type>', local=WIRED[0]):
+            route = f'  interface: {device}\n  flags: <{flags}>\n'
+            info = f'\tinet {local} netmask 0xfffffffc broadcast 192.168.77.3\n\tmedia: {medium}\n\tstatus: {state}\n'
+            ports = f'Hardware Port: {label}\nDevice: {device}\n'
+            with mock.patch.object(profile, 'network_info', side_effect=[route, info, ports]):
+                return profile.mac_link(*WIRED)
+        self.assertEqual(inspect(), 'bridge0')
+        self.assertEqual(inspect(device='en9', label='AX88179B', medium='autoselect (1000baseT <full-duplex>)'), 'en9')
+        for change in ({'device': 'en0', 'label': 'Wi-Fi'}, {'device': 'utun1'}, {'flags': 'UP,GATEWAY'},
+                       {'state': 'inactive'}, {'label': 'Unknown'}, {'local': WIRED[1]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                inspect(**change)
+
+    def test_linux_requires_on_link_address_and_carrier(self):
+        def inspect(device='thunderbolt0', wireless=False, physical=True, flags=('UP', 'LOWER_UP'), **route):
+            route = {'dev': device, 'prefsrc': WIRED[1], **route}
+            link = {'ifname': device, 'flags': flags, 'link_type': 'ether',
+                    'addr_info': [{'family': 'inet', 'local': WIRED[1], 'prefixlen': 30}]}
+            def present(path):
+                return (physical and path.name == 'device') or (wireless and path.name == 'phy80211')
+            with mock.patch.object(profile, 'network_info', side_effect=[json.dumps([route]), json.dumps([link])]), \
+                 mock.patch.object(Path, 'exists', present):
+                return profile.linux_link(*reversed(WIRED))
+        self.assertEqual(inspect(), 'thunderbolt0')
+        self.assertEqual(inspect('enp7s0'), 'enp7s0')
+        for change in ({'device': 'lo', 'physical': False}, {'device': '../en0'}, {'wireless': True},
+                       {'flags': ['UP']}, {'prefsrc': '192.168.77.9'}, {'gateway': '192.168.77.254'}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                inspect(**change)
+
+    def test_mac_suggests_only_the_active_wired_pair(self):
+        ports = ('Hardware Port: Wi-Fi\nDevice: en0\nHardware Port: AX88179B\nDevice: en9\n'
+                 'Hardware Port: Thunderbolt Bridge\nDevice: bridge0\n')
+        states = ('en0: flags=UP\n\tinet 10.0.0.1 netmask 0xffffff00\n\tstatus: active\n'
+                  'en9: flags=UP\n\tinet 192.168.77.1 netmask 0xfffffffc broadcast 192.168.77.3\n'
+                  '\tmedia: autoselect (1000baseT <full-duplex>)\n\tstatus: active\n'
+                  'bridge0: flags=UP\n\tinet 10.0.1.7 netmask 0xffffff00\n\tstatus: inactive\n'
+                  'utun1: flags=UP\n\tinet 10.0.2.7 netmask 0xffffff00\n\tstatus: active\n')
+        with mock.patch.object(profile.sys, 'platform', 'darwin'), \
+             mock.patch.object(profile, 'network_info', side_effect=[ports, states]), \
+             mock.patch.object(profile.socket, 'socket', side_effect=AssertionError('network probe')):
+            self.assertEqual(profile.cable_ports('mac'), {'ports': [
+                {'interface': 'en9', 'local': WIRED[0], 'prefix': 30, 'peer': WIRED[1]}], 'inputStarted': False})
+
+    def test_linux_cable_suggestions_do_not_guess_peers_on_larger_subnets(self):
+        def link(device, address, prefix=16, **extra):
+            return {'ifname': device, 'link_type': 'ether', 'flags': ['UP', 'LOWER_UP'],
+                    'addr_info': [{'family': 'inet', 'local': address, 'prefixlen': prefix, **extra}]}
+        links = [link('thunderbolt0', '169.254.23.47'), link('enp7s0', '10.23.5.14', 31),
+                 link('wlp6s0', '192.168.1.8', 24), link('eth1', '192.168.9.10', 24, tentative=True),
+                 link('eth2', '203.0.113.2', 30), link('eth3', '10.1.0.0', 24), link('eth4', '10.2.0.1', 32)]
+        with mock.patch.object(profile.sys, 'platform', 'linux'), \
+             mock.patch.object(profile, 'network_info', return_value=json.dumps(links)), \
+             mock.patch.object(Path, 'exists', lambda path: path.name == 'device' or
+                               (path.parent.name == 'wlp6s0' and path.name == 'wireless')), \
+             mock.patch.object(profile.socket, 'socket', side_effect=AssertionError('network probe')):
+            self.assertEqual(profile.cable_ports('ubuntu'), {'ports': [
+                {'interface': 'thunderbolt0', 'local': '169.254.23.47', 'prefix': 16},
+                {'interface': 'enp7s0', 'local': '10.23.5.14', 'prefix': 31, 'peer': '10.23.5.15'}],
+                'inputStarted': False})
+
+    def test_kernel_route_source_must_match_without_sending_payload(self):
+        with mock.patch.object(profile.sys, 'platform', 'linux'), \
+             mock.patch.object(profile, 'linux_link', return_value='enp7s0'), \
+             mock.patch.object(profile.socket, 'socket') as sock:
+            probe = sock.return_value.__enter__.return_value
+            probe.getsockname.return_value = (WIRED[1], 8800)
+            self.assertEqual(profile.wired_link('ubuntu', WIRED),
+                             {'local': WIRED[1], 'peer': WIRED[0], 'interface': 'enp7s0'})
+            probe.connect.assert_called_once_with((WIRED[0], 9))
+            probe.send.assert_not_called()
+            probe.sendto.assert_not_called()
+            probe.getsockname.return_value = ('192.168.1.8', 8801)
+            with self.assertRaisesRegex(ValueError, 'different source'):
+                profile.wired_link('ubuntu', WIRED)
+            with self.assertRaisesRegex(ValueError, 'own computer'):
+                profile.wired_link('mac', WIRED)
+
+    def test_cable_check_reports_available_speed_without_changing_route_identity(self):
+        route = {'interface': 'en9', 'local': WIRED[0], 'peer': WIRED[1]}
+        with mock.patch.object(profile.sys, 'platform', 'darwin'), \
+             mock.patch.object(profile, 'run', return_value={'wired': route}) as dry, \
+             mock.patch.object(profile, 'network_info') as inspect:
+            for medium, speed in [('1000baseT <full-duplex>', 1000), ('2.5Gbase-T', 2500),
+                                  ('10Gbase-T', 10000), ('<unknown type>', None)]:
+                inspect.return_value = f'\tmedia: autoselect ({medium})\n\tstatus: active\n'
+                result = profile.check_link('test', WIRED)
+                dry.assert_called_with('test', dry_run=True, wired=WIRED)
+                inspect.assert_called_with('/sbin/ifconfig', 'en9')
+                self.assertIs(result['inputStarted'], False)
+                self.assertEqual(result['wired'].get('reportedMbps'), speed)
+                self.assertNotIn('reportedMbps', route)
+        with mock.patch.object(profile.sys, 'platform', 'linux'), mock.patch.object(Path, 'read_text') as read:
+            for value, speed in [('2500\n', 2500), ('-1', None), ('4294967295', None), ('unknown', None)]:
+                read.return_value = value
+                self.assertEqual(profile.port_speed('enp7s0'), speed)
+            read.side_effect = OSError('not available')
+            self.assertIsNone(profile.port_speed('thunderbolt0'))
 
 
 class Profiles(unittest.TestCase):
@@ -261,6 +377,75 @@ class Profiles(unittest.TestCase):
         self.assertEqual(settings['server']['enableclipboard'], 'false')
         self.assertEqual((mac / 'config/tls/trusted-clients').read_text(),
                          'v2:sha256:' + profile.read_json(ubuntu / 'pairing.json')['coreFingerprint'] + '\n')
+
+    def test_wired_run_is_ephemeral_and_keeps_both_pins_and_journal(self):
+        mac, ubuntu = self.endpoints()
+        # Exercise both the original and the generation-based profile formats.
+        profile.update(ubuntu, self.package / 'deskflow-core', self.package / 'deskflow-windowshare',
+                       {'screen': 3, 'clipboardText': True})
+        for root in (mac, ubuntu):
+            original = profile.launch_plan(root)
+            saved = profile.configuration_root(root, profile.load(root))
+            before = (root / 'profile.json').read_bytes()
+            with mock.patch.object(profile, 'wired_link', return_value={'interface': 'fixture'}), \
+                 contextlib.ExitStack() as resources:
+                plan = profile.launch_plan(root, wired=WIRED, resources=resources)
+                directory = Path(plan['command'][plan['command'].index('--settings') + 1]).parent
+                self.assertEqual(profile.private_root(directory), directory.resolve())
+                self.assertNotEqual(directory, saved)
+                self.assertEqual(plan['journal'], original['journal'])
+                self.assertEqual(plan['peer'], original['peer'])
+                settings = configparser.ConfigParser()
+                settings.read(directory / 'core.ini')
+                self.assertEqual(settings['security']['certificate'], str(saved / 'tls/deskflow.pem'))
+                self.assertTrue(settings['security'].getboolean('checkpeerfingerprints'))
+                self.assertTrue(settings['security'].getboolean('tlsenabled'))
+                self.assertEqual(settings['core']['interface'], WIRED[0 if root == mac else 1])
+                self.assertFalse((directory / 'tls/deskflow.pem').exists())
+                trusted = 'tls/trusted-clients' if root == mac else 'tls/trusted-servers'
+                self.assertEqual((directory / trusted).read_bytes(), (saved / trusted).read_bytes())
+                if root == mac:
+                    self.assertEqual(settings['server']['externalconfigfile'], str(saved / 'server.conf'))
+                    self.assertEqual(profile.read_json(directory / 'host.json'),
+                                     {**profile.read_json(saved / 'host.json'), 'listen': WIRED[0],
+                                      'retina': True, 'captureFps': 60})
+                    self.assertEqual(plan['video'], 'retina-60')
+                else:
+                    self.assertEqual(settings['client']['remotehost'], WIRED[0])
+                    self.assertEqual(profile.read_json(directory / 'provider.json'),
+                                     {**profile.read_json(saved / 'provider.json'), 'connect': WIRED[0],
+                                      'sourceAddress': WIRED[1]})
+            self.assertFalse(directory.exists())
+            self.assertEqual((root / 'profile.json').read_bytes(), before)
+            self.assertEqual(profile.launch_plan(root), original)
+
+    def test_wired_video_override_and_dry_run(self):
+        root, ubuntu = self.endpoints()
+        with mock.patch.object(profile, 'wired_link', return_value={'interface': 'fixture'}), \
+             mock.patch.object(profile, 'running_cores', side_effect=AssertionError('checked desktop')):
+            self.assertEqual(profile.run(root, dry_run=True, wired=WIRED)['video'], 'retina-60')
+            self.assertFalse(list(root.glob('.wired-*')))
+            with self.assertRaisesRegex(ValueError, 'with --wired'):
+                profile.run(root, dry_run=True, standard_video=True)
+            with self.assertRaisesRegex(ValueError, 'on the Mac'):
+                profile.run(ubuntu, dry_run=True, wired=WIRED, standard_video=True)
+            with contextlib.ExitStack() as resources:
+                plan = profile.launch_plan(root, wired=WIRED, standard_video=True, resources=resources)
+                self.assertEqual(plan['video'], 'standard')
+                self.assertEqual(profile.read_json(Path(plan['command'][-1].split('=', 1)[1])),
+                                 {**profile.read_json(root / 'config/host.json'), 'listen': WIRED[0]})
+
+    def test_wired_refuses_missing_link_and_tampered_saved_files_before_start(self):
+        root, _ = self.endpoints()
+        with mock.patch.object(profile, 'wired_link', side_effect=ValueError('no cable')) as check, \
+             mock.patch.object(profile.subprocess, 'Popen', side_effect=AssertionError('launched')):
+            with self.assertRaisesRegex(ValueError, 'no cable'):
+                profile.run(root, wired=WIRED)
+            (root / 'config/host.json').write_text('{}')
+            with self.assertRaisesRegex(ValueError, 'configuration changed'):
+                profile.run(root, wired=WIRED)
+            self.assertEqual(check.call_count, 1)
+            self.assertFalse(list(root.glob('.wired-*')))
 
     def test_public_pairing_file_has_no_private_material(self):
         root = self.initialize('mac')
@@ -599,7 +784,10 @@ class Profiles(unittest.TestCase):
     def test_controller_disappearance_stops_the_owned_core(self):
         self.stoppable_session(controller=True)
 
-    def stoppable_session(self, controller=False):
+    def test_cable_disconnect_drains_core_and_keeps_recovery(self):
+        self.stoppable_session(unplug=True)
+
+    def stoppable_session(self, controller=False, unplug=False):
         (self.package / 'deskflow-core').write_text('#!' + sys.executable + '\n' + r'''
 import os,socket
 with socket.socket(socket.AF_UNIX) as server:
@@ -618,7 +806,7 @@ with socket.socket(socket.AF_UNIX) as server:
             self.addCleanup(os.close, read_end)
         class StopOnReadiness(logging.Handler):
             def emit(self, record):
-                if record.getMessage() == 'owned-fixture-ready':
+                if not unplug and record.getMessage() == 'owned-fixture-ready':
                     if controller:
                         os.close(write_end)
                     else:
@@ -630,7 +818,16 @@ with socket.socket(socket.AF_UNIX) as server:
         with mock.patch.object(profile, 'running_cores', return_value=[]), \
              mock.patch.dict(os.environ, {'XDG_SESSION_TYPE': 'wayland', 'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/unused'}), \
              mock.patch('builtins.print'):
-            result = profile.run(root, control_fd=read_end)
+            if unplug:
+                link = {'interface': 'fixture'}
+                with mock.patch.object(profile, 'wired_link', side_effect=[link, link, ValueError('no cable')]), \
+                     self.assertRaisesRegex(ValueError, 'cable link was lost'):
+                    profile.run(root, wired=WIRED)
+                result = profile.read_json(root / 'session.json')
+                self.assertEqual(result['stopReason'], 'wired-link-lost')
+                self.assertFalse(list(root.glob('.wired-*')))
+            else:
+                result = profile.run(root, control_fd=read_end)
         self.assertEqual(signal.getsignal(signal.SIGHUP), before)
         self.assertEqual(result['exitCode'], 0)
         self.assertTrue(result['stopRequested'])

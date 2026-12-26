@@ -11,6 +11,10 @@
 #include <cmath>
 #include <limits>
 #include <utility>
+#ifdef WINDOWSHARE_QT_WAYLAND
+#include <QtGui/qpa/qplatformscreen.h>
+#include <QtGui/qpa/qplatformwindow.h>
+#endif
 
 namespace deskflow::windowshare {
 WindowDragPreviewController::Paint WindowDragPreviewController::Paint::fromWindow(
@@ -18,6 +22,24 @@ WindowDragPreviewController::Paint WindowDragPreviewController::Paint::fromWindo
 )
 {
   QList<QRect> workAreas;
+#ifdef WINDOWSHARE_QT_WAYLAND
+  // Core coordinates and Mutter's move/readback use compositor units. Qt
+  // applies its own UI scaling to QWindow and QScreen, while the backing
+  // buffer can have a separate scale. Read both native extents from QPA.
+  if (QGuiApplication::platformName().startsWith(QStringLiteral("wayland"))) {
+    const auto *platform = window.handle();
+    if (!platform)
+      return {};
+    for (auto *screen : QGuiApplication::screens()) {
+      if (!screen->handle())
+        return {};
+      workAreas.append(screen->handle()->availableGeometry());
+    }
+    const auto client = platform->geometry().size();
+    const auto outer = QRect(QPoint{}, client).marginsAdded(platform->frameMargins()).size();
+    return {std::move(association), geometry, serial, surface, client, outer, std::move(workAreas)};
+  }
+#endif
   for (auto *screen : QGuiApplication::screens())
     workAreas.append(screen->availableGeometry());
   // QWidget::frameGeometry() can omit Wayland client-side decorations.

@@ -40,6 +40,7 @@ CGEventRef targetedOriginalInputEvent(
 CGWindowID annotatedInputWindow(CGEventRef event);
 } // namespace deskflow::windowshare::native
 
+using deskflow::windowshare::CaptureSettings;
 using deskflow::windowshare::FocusLease;
 using deskflow::windowshare::ForwardingScope;
 using deskflow::windowshare::InputLedger;
@@ -955,8 +956,9 @@ int main(int argc, char **argv)
   {
     NativeHost host(path);
     check(
-        host.captureFrameRate() == 30 && host.setCaptureFrameRate(60) && host.captureFrameRate() == 60 &&
-            !host.setCaptureFrameRate(45) && host.captureFrameRate() == 60 && host.setCaptureFrameRate(30),
+        host.captureSettings() == CaptureSettings{} && host.setCaptureSettings({60, false}) &&
+            !host.setCaptureSettings({45, false}) && host.captureSettings() == CaptureSettings{60, false} &&
+            !host.setCaptureSettings({60, true}) && host.setCaptureSettings({30, false}),
         "native startup configuration selects30/60 and an invalid option leaves it unchanged"
     );
     // This deliberately never starts the event loop: --recover has the same

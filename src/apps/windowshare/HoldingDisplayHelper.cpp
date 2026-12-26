@@ -25,7 +25,7 @@ int main(int argc, char **argv)
   QCoreApplication app(argc, argv);
   const auto args = app.arguments();
   struct stat input{}, output{};
-  if (args.size() != 4 || args[1] != QStringLiteral("--owned-stdio") || fstat(STDIN_FILENO, &input) != 0 ||
+  if (args.size() != 5 || args[1] != QStringLiteral("--owned-stdio") || fstat(STDIN_FILENO, &input) != 0 ||
       !S_ISFIFO(input.st_mode) || fstat(STDOUT_FILENO, &output) != 0 || !S_ISFIFO(output.st_mode)) {
     std::fprintf(stderr, "This helper requires the host's owned stdin/stdout pipes.\n");
     return 2;
@@ -42,11 +42,10 @@ int main(int argc, char **argv)
       app.quit();
     }
   });
-  bool widthValid = false, heightValid = false;
-  const unsigned width = args[2].toUInt(&widthValid), height = args[3].toUInt(&heightValid);
+  const deskflow::windowshare::HoldingDisplayMode mode{args[2].toUInt(), args[3].toUInt(), args[4].toUInt()};
   deskflow::windowshare::HoldingDisplay display;
   QString reason;
-  if (!widthValid || !heightValid || !display.create(&reason, width, height)) {
+  if (!display.create(&reason, mode)) {
     const auto response =
         QJsonDocument(QJsonObject{{"state", "error"}, {"error", reason}}).toJson(QJsonDocument::Compact) + '\n';
     ::write(STDOUT_FILENO, response.constData(), static_cast<std::size_t>(response.size()));

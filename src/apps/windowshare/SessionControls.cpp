@@ -3,9 +3,11 @@
  * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
  */
 #include "SessionControls.h"
+#include "DirectLink.h"
 
 #include <QCheckBox>
 #include <QCloseEvent>
+#include <QComboBox>
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDesktopServices>
@@ -15,6 +17,7 @@
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QLabel>
 #include <QLineEdit>
@@ -195,6 +198,51 @@ SessionControls::SessionControls(SessionControlTools tools, QWidget *parent)
   pairForm->addRow(pairRow);
   layout->addWidget(pairing);
   const bool mac = m_tools.role == "mac";
+  m_connection = new QComboBox(this);
+  m_connection->setObjectName("sessionConnection");
+  m_connection->setAccessibleName("Connection for this session");
+  m_connection->addItems({"Wi-Fi / saved network", "USB-C / Ethernet"});
+  m_wiredPanel = new QGroupBox("Direct cable", this);
+  auto *wired = new QVBoxLayout(m_wiredPanel);
+  auto *hintCable = new QLabel(
+      "Use Thunderbolt networking or an Ethernet adapter. Enter the same pair of "
+      "addresses on both computers.",
+      m_wiredPanel
+  );
+  hintCable->setWordWrap(true);
+  wired->addWidget(hintCable);
+  auto *addresses = new QHBoxLayout;
+  const auto addressField = [&](const QString &label, const QString &ip, const char *name) {
+    auto *field = new QLineEdit(ip, m_wiredPanel);
+    field->setObjectName(name);
+    field->setAccessibleName(label + " wired IPv4 address");
+    field->setMaxLength(15);
+    addresses->addWidget(new QLabel(label, m_wiredPanel));
+    addresses->addWidget(field, 1);
+    connect(field, &QLineEdit::textChanged, this, [this] { refreshConnection(); });
+    return field;
+  };
+  m_wiredMac = addressField("Mac", "192.168.77.1", "wiredMacAddress");
+  m_wiredUbuntu = addressField("Ubuntu", "192.168.77.2", "wiredUbuntuAddress");
+  m_findPort = button("Find address", "findCablePort", m_wiredPanel);
+  addresses->addWidget(m_findPort);
+  m_checkLink = button("Check cable", "checkLink", m_wiredPanel);
+  addresses->addWidget(m_checkLink);
+  wired->addLayout(addresses);
+  m_linkDetail = new QLabel(m_wiredPanel);
+  m_linkDetail->setTextFormat(Qt::PlainText);
+  m_linkDetail->setWordWrap(true);
+  m_linkDetail->setObjectName("linkDetail");
+  wired->addWidget(m_linkDetail);
+  m_retina = new QCheckBox("Retina quality · up to 60 fps", m_wiredPanel);
+  m_retina->setObjectName("retinaCapture");
+  m_retina->setChecked(true);
+  m_retina->setVisible(mac);
+  wired->addWidget(m_retina);
+  layout->addWidget(m_wiredPanel);
+  connect(m_connection, &QComboBox::currentIndexChanged, this, [this] { refreshConnection(); });
+  connect(m_findPort, &QPushButton::clicked, this, [this] { invoke("cable-ports", {}); });
+  connect(m_checkLink, &QPushButton::clicked, this, [this] { invoke("check-link", wiredArguments()); });
   auto *support = new QGroupBox(mac ? "Mac permissions" : "Ubuntu desktop support", this);
   auto *supportLayout = new QVBoxLayout(support);
   m_supportDetail = new QLabel(
@@ -229,6 +277,7 @@ SessionControls::SessionControls(SessionControlTools tools, QWidget *parent)
   actions->addWidget(m_logs);
   actions->addWidget(m_setupToggle);
   actions->addStretch();
+  actions->addWidget(m_connection);
   actions->addWidget(m_start);
   layout->addLayout(actions);
   connect(m_setupToggle, &QPushButton::clicked, this, [this] {
@@ -289,10 +338,17 @@ SessionControls::SessionControls(SessionControlTools tools, QWidget *parent)
     invoke("pair", arguments);
   });
   connect(m_start, &QPushButton::clicked, this, [this] {
-    if (m_busy)
+    if (m_busy) {
       stop();
-    else
-      invoke("run", {"--control-stdin"});
+      return;
+    }
+    QStringList arguments{"--control-stdin"};
+    if (m_connection->currentIndex() == 1) {
+      arguments.append(wiredArguments());
+      if (m_tools.role == "mac" && !m_retina->isChecked())
+        arguments.append("--standard-video");
+    }
+    invoke("run", arguments);
   });
   connect(m_logs, &QPushButton::clicked, this, [this] {
     QDesktopServices::openUrl(QUrl::fromLocalFile(QDir(m_directory->text()).filePath("logs")));
@@ -346,12 +402,66 @@ QStringList SessionControls::profileArguments() const
   return {"--profile", m_directory->text()};
 }
 
+QStringList SessionControls::wiredArguments() const
+{
+  return {"--wired", m_wiredMac->text(), m_wiredUbuntu->text()};
+}
+
+void SessionControls::refreshConnection()
+{
+  if (!m_busy && (m_operation == "check-link" || m_operation == "cable-ports") && m_profile.value("paired").toBool())
+    message("Connection changed", "The selected connection applies only to this sharing session.");
+  m_linkDetail->setText(
+      validDirectLink(m_wiredMac->text(), m_wiredUbuntu->text())
+          ? "Check the local route before stopping regular Deskflow."
+          : "Enter two different wired IPv4 addresses."
+  );
+  updateButtons();
+  QTimer::singleShot(0, this, [this] { resize(width(), sizeHint().height()); });
+}
+
+void SessionControls::suggestCable(const QJsonObject &result)
+{
+  const auto ports = result.value("ports").toArray();
+  if (result.value("inputStarted").toBool(true) || !result.value("ports").isArray()) {
+    message("Cable check failed", "Could not read the local cable addresses.");
+    return;
+  }
+  if (ports.size() != 1) {
+    m_linkDetail->setText("The addresses above are unchanged.");
+    if (ports.isEmpty())
+      message("No active cable address", "Connect the cable and give this port a private IPv4 address.");
+    else
+      message("Multiple cable addresses", "Enter the addresses of the two ports you want to use.");
+    return;
+  }
+  const auto entry = ports.first().toObject();
+  const auto local = entry.value("local").toString(), peer = entry.value("peer").toString();
+  const auto device = entry.value("interface").toString();
+  const QHostAddress ip(local);
+  if (device.isEmpty() || !unicastIPv4(ip) || ip.isLoopback() || ip.toString() != local ||
+      (!peer.isEmpty() && !validDirectLink(local, peer))) {
+    message("Cable check failed", "The local cable address could not be verified.");
+    return;
+  }
+  const bool mac = m_tools.role == "mac";
+  (mac ? m_wiredMac : m_wiredUbuntu)->setText(local);
+  if (!peer.isEmpty())
+    (mac ? m_wiredUbuntu : m_wiredMac)->setText(peer);
+  m_linkDetail->setText("Found " + local + " on " + device + ". Check the cable on both computers.");
+  message(
+      "Cable address found", peer.isEmpty() ? "Enter the other computer’s wired address too."
+                                            : "Confirm the suggested pair on the other computer."
+  );
+}
+
 void SessionControls::inspect()
 {
   if (m_busy)
     return;
   m_profile = {};
   m_support = {};
+  m_connection->setCurrentIndex(0);
   m_supportDetail->setText(
       m_tools.role == "mac" ? "Create or open a setup to check Mac permissions."
                             : "Create or open a setup to check Ubuntu support."
@@ -396,8 +506,9 @@ void SessionControls::invoke(const QString &operation, QStringList arguments)
   arguments.prepend(m_tools.script);
   arguments.prepend("-I");
   arguments.append(profileArguments());
+  const bool cable = operation == "check-link" || operation == "cable-ports";
   message(
-      operation == "run" ? "Starting sharing…" : "Updating setup…",
+      operation == "run" ? "Starting sharing…" : (cable ? "Checking cable…" : "Updating setup…"),
       operation == "run" ? "Start sharing on both computers. Once connected, drag a Mac titlebar through the top edge."
                          : "This step does not start keyboard or pointer sharing."
   );
@@ -441,11 +552,14 @@ void SessionControls::finish(int exitCode, QProcess::ExitStatus status)
     return;
   }
   if (exitCode != 0 || status != QProcess::NormalExit || m_outputOverflow) {
+    const bool cable = operation == "check-link" || operation == "cable-ports";
+    if (cable || (operation == "run" && m_connection->currentIndex() == 1))
+      m_linkDetail->setText("Check both cable ports and their addresses before retrying.");
     const auto marker = m_output.lastIndexOf("Window sharing:");
     message(
-        "Window sharing could not continue", marker >= 0
-                                                 ? QString::fromUtf8(m_output.mid(marker + 15, 700)).trimmed()
-                                                 : "The session could not continue. Open logs for the failure details."
+        cable ? "Cable unavailable" : "Window sharing could not continue",
+        marker >= 0 ? QString::fromUtf8(m_output.mid(marker + 15, 700)).trimmed()
+                    : "The session could not continue. Open logs for the failure details."
     );
     return;
   }
@@ -460,6 +574,27 @@ void SessionControls::finish(int exitCode, QProcess::ExitStatus status)
   const auto document = QJsonDocument::fromJson(m_output, &error);
   if (error.error != QJsonParseError::NoError || !document.isObject()) {
     message("Setup returned an invalid result", "Open the logs for details. Sharing has not started.");
+    return;
+  }
+  if (operation == "cable-ports") {
+    suggestCable(document.object());
+    return;
+  }
+  if (operation == "check-link") {
+    const auto result = document.object();
+    const auto link = result.value("wired").toObject();
+    const auto device = link.value("interface").toString();
+    const bool mac = m_tools.role == "mac";
+    if (device.isEmpty() || result.value("inputStarted").toBool(true) ||
+        link.value("local").toString() != (mac ? m_wiredMac : m_wiredUbuntu)->text() ||
+        link.value("peer").toString() != (mac ? m_wiredUbuntu : m_wiredMac)->text()) {
+      message("Cable check failed", "The result did not match the selected addresses.");
+      return;
+    }
+    const auto speed = link.value("reportedMbps").toInt();
+    const auto rate = speed > 0 && speed <= 1'000'000 ? QString(" (%1 Mbit/s)").arg(speed) : QString{};
+    m_linkDetail->setText("Local route verified on " + device + rate + ". Check the other computer too.");
+    message("Cable route verified", "The saved network and regular Deskflow connection are unchanged.");
     return;
   }
   if (operation != "inspect") {
@@ -586,6 +721,14 @@ void SessionControls::updateButtons()
 {
   const bool created = !m_profile.isEmpty(), paired = m_profile.value("paired").toBool();
   const bool packageReady = m_profile.value("packageReady").toBool(), changed = hasSetupChanges();
+  const bool wired = m_connection->currentIndex() == 1;
+  const bool valid = !wired || validDirectLink(m_wiredMac->text(), m_wiredUbuntu->text());
+  m_connection->setVisible(paired && packageReady);
+  m_connection->setEnabled(!m_busy);
+  m_wiredPanel->setVisible(paired && packageReady && wired);
+  m_wiredPanel->setEnabled(!m_busy);
+  m_findPort->setEnabled(!changed);
+  m_checkLink->setEnabled(valid && !changed);
   const bool changeSize = m_setupPanel->isHidden() == m_showSetup;
   m_setupPanel->setVisible(m_showSetup);
   m_pairingPanel->setVisible(m_showSetup);
@@ -611,7 +754,7 @@ void SessionControls::updateButtons()
   m_start->setText(m_stopping ? "Stopping…" : (m_busy && m_operation == "run" ? "Stop sharing" : "Start sharing"));
   const bool supportReady = m_support.value("ready").toBool();
   m_start->setEnabled(
-      !m_stopping && (m_busy ? m_operation == "run" : paired && packageReady && !changed && supportReady)
+      !m_stopping && (m_busy ? m_operation == "run" : paired && packageReady && !changed && supportReady && valid)
   );
   m_checkSupport->setEnabled(!m_busy && created && packageReady);
   const auto supportAction = m_support.value("action").toString();

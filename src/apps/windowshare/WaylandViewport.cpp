@@ -284,6 +284,39 @@ std::optional<WaylandWindowAssociation> associateWaylandWindow(
 #endif
 }
 
+WaylandPreviewFrame::WaylandPreviewFrame(QWindow *window, const WaylandViewportGeometry &expected)
+{
+#ifdef WINDOWSHARE_SUPPORTED_QT_WAYLAND
+  if (readWaylandViewport(window) != std::optional(expected))
+    return;
+  // Requested during paint, before Qt commits the actual preview buffer.
+  // Qt owns the surface, commit and event dispatch. No extra commit, wait
+  // or timer can advance the preview. Mutter still verifies the exact actor.
+  auto *surface = reinterpret_cast<wl_surface *>(expected.surface);
+  static const wl_callback_listener listener{[](void *data, wl_callback *callback, std::uint32_t) {
+    auto *frame = static_cast<WaylandPreviewFrame *>(data);
+    if (frame->m_callback != callback)
+      return;
+    wl_callback_destroy(std::exchange(frame->m_callback, nullptr));
+    frame->m_ready = true;
+  }};
+  m_callback = wl_surface_frame(surface);
+  if (m_callback && wl_callback_add_listener(m_callback, &listener, this) != 0)
+    wl_callback_destroy(std::exchange(m_callback, nullptr));
+#else
+  (void)window;
+  (void)expected;
+#endif
+}
+
+WaylandPreviewFrame::~WaylandPreviewFrame()
+{
+#ifdef WINDOWSHARE_SUPPORTED_QT_WAYLAND
+  if (m_callback)
+    wl_callback_destroy(m_callback);
+#endif
+}
+
 QtWaylandQueueWitness::QtWaylandQueueWitness(QObject *parent) : QObject(parent)
 {
   m_timeout.setSingleShot(true);

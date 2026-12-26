@@ -12,6 +12,7 @@ shutdown uses the private IPC stop command, with the child PID checked using
 SO_PEERCRED before any command is sent. Core signals are only fallback cleanup.
 """
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -233,12 +234,10 @@ def run_core(executable, root, display, authority, port, xvfb, *, observe):
             terminate_owned(process, label + " core")
 
 
-def main(executable):
+@contextlib.contextmanager
+def private_display():
     if sys.platform != "linux":
         raise RuntimeError("This smoke test only runs on Linux and always creates its own Xvfb")
-    executable = Path(executable).resolve(strict=True)
-    if not executable.is_file() or not os.access(executable, os.X_OK):
-        raise RuntimeError("CORE_EXECUTABLE must be an executable regular file")
     xvfb_program, xauth = shutil.which("Xvfb"), shutil.which("xauth")
     if not xvfb_program or not xauth:
         raise RuntimeError("This smoke test requires Xvfb and xauth on PATH")
@@ -270,13 +269,7 @@ def main(executable):
                 finally:
                     os.close(read_fd)
                 write_authority(xauth, client_authority, display, cookie, environment)
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
-                    reservation.bind(("127.0.0.1", 0))
-                    # Keep ownership without listen(): every connection is
-                    # refused and another process cannot claim this endpoint.
-                    port = reservation.getsockname()[1]
-                    run_core(executable, root, display, client_authority, port, xvfb, observe=False)
-                    snapshot = run_core(executable, root, display, client_authority, port, xvfb, observe=True)
+                yield root, display, client_authority, xvfb
                 terminate_owned(xvfb, "Xvfb", require_clean=True)
         except BaseException:
             for path in sorted(root.glob("*.log")):
@@ -284,6 +277,20 @@ def main(executable):
             raise
         finally:
             terminate_owned(xvfb, "Xvfb")
+
+
+def main(executable):
+    executable = Path(executable).resolve(strict=True)
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        raise RuntimeError("CORE_EXECUTABLE must be an executable regular file")
+    with private_display() as (root, display, client_authority, xvfb):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            # Keep ownership without listen(): every connection is
+            # refused and another process cannot claim this endpoint.
+            port = reservation.getsockname()[1]
+            run_core(executable, root, display, client_authority, port, xvfb, observe=False)
+            snapshot = run_core(executable, root, display, client_authority, port, xvfb, observe=True)
     print(json.dumps({
         "ordinary_observer_disabled": True, "opt_in_observation": snapshot,
         "core_ipc_clean_exit": True, "private_xvfb_clean_exit": True,

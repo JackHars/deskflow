@@ -3,12 +3,16 @@
  * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
  */
 #include "VideoDecoder.h"
+#include "CaptureSettings.h"
 #include "Core.h"
 
 #include <QFileInfo>
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <utility>
 
 extern "C"
 {
@@ -22,6 +26,69 @@ extern "C"
 namespace deskflow::windowshare {
 namespace {
 constexpr std::int64_t maxDecodedPixels = 64 * 1024 * 1024;
+
+// One UHD image fits in the cache. Counting the currently displayed frame
+// against that allowance would force another 32 MiB allocation every other
+// frame. Return storage only after the last QImage reference goes away, on
+// whichever thread releases it. A new geometry or reset retires the pool.
+class ConversionPool final : public std::enable_shared_from_this<ConversionPool>
+{
+public:
+  explicit ConversionPool(QSize size) : size(size)
+  {
+    const auto bytes = std::int64_t(size.width()) * size.height() * 4;
+    m_capacity = std::min(m_idle.size(), std::size_t(convertedImageBudget / bytes));
+  }
+  const QSize size;
+
+  QImage acquire(bool &reused)
+  {
+    reused = false;
+    if (!m_capacity)
+      return QImage(size, QImage::Format_RGB32);
+    std::unique_ptr<Buffer> buffer;
+    {
+      std::lock_guard lock(m_mutex);
+      if (m_count)
+        buffer = std::move(m_idle[--m_count]);
+    }
+    if (buffer) {
+      reused = true;
+    } else {
+      buffer = std::make_unique<Buffer>();
+      buffer->pool = weak_from_this();
+      buffer->storage = QImage(size, QImage::Format_RGB32);
+      if (buffer->storage.isNull())
+        return {};
+    }
+    auto &pixels = buffer->storage;
+    QImage image(
+        pixels.bits(), size.width(), size.height(), pixels.bytesPerLine(), pixels.format(), release, buffer.get()
+    );
+    if (!image.isNull())
+      buffer.release(); // Owned by the QImage cleanup callback.
+    return image;
+  }
+
+private:
+  struct Buffer
+  {
+    std::weak_ptr<ConversionPool> pool;
+    QImage storage;
+  };
+  static void release(void *data) noexcept
+  {
+    std::unique_ptr<Buffer> buffer(static_cast<Buffer *>(data));
+    if (auto pool = buffer->pool.lock()) {
+      std::lock_guard lock(pool->m_mutex);
+      if (pool->m_count < pool->m_capacity)
+        pool->m_idle[pool->m_count++] = std::move(buffer);
+    }
+  }
+  std::mutex m_mutex;
+  std::array<std::unique_ptr<Buffer>, 3> m_idle;
+  std::size_t m_capacity = 0, m_count = 0;
+};
 
 QString ffmpegError(int error)
 {
@@ -57,13 +124,7 @@ struct VideoDecoder::Impl
   SwsContext *scaler = nullptr;
   AVPixelFormat hardwareFormat = AV_PIX_FMT_NONE;
   QString name = QStringLiteral("software");
-  // Conversion is frequent and the GUI may still own previous results. Keep
-  // only three small, reusable images; never write through a shared image.
-  // Larger formats use the existing uncached allocation path. This avoids
-  // repeated 1080p malloc/free churn without retaining a large-frame pool.
-  static constexpr std::int64_t maxCachedImageBytes = 32 * 1024 * 1024;
-  std::array<QImage, 3> convertedImages;
-  QSize convertedSize;
+  std::shared_ptr<ConversionPool> convertedImages;
 
   ~Impl()
   {
@@ -72,8 +133,7 @@ struct VideoDecoder::Impl
 
   void clear()
   {
-    convertedImages = {};
-    convertedSize = {};
+    convertedImages.reset();
     sws_freeContext(scaler);
     scaler = nullptr;
     av_packet_free(&packet);
@@ -223,25 +283,12 @@ struct VideoDecoder::Impl
           pixels->height, AV_PIX_FMT_RGB32, SWS_BILINEAR, nullptr, nullptr, nullptr
       );
       const QSize size(pixels->width, pixels->height);
-      if (convertedSize != size) {
-        convertedImages = {};
-        convertedSize = size;
-      }
-      QImage uncached;
-      QImage *image = &uncached;
-      const auto bytes = std::int64_t(pixels->width) * pixels->height * 4;
-      if (bytes <= maxCachedImageBytes / std::int64_t(convertedImages.size())) {
-        for (auto &candidate : convertedImages)
-          if (candidate.isNull() || candidate.isDetached()) {
-            image = &candidate;
-            break;
-          }
-      }
+      if (!convertedImages || convertedImages->size != size)
+        convertedImages = std::make_shared<ConversionPool>(size);
       // H.264 is opaque. Both RGB32 formats use native-endian 0xffRRGGBB;
       // Qt can paint it directly without another RGBA-to-premultiplied pass.
-      if (image->isNull())
-        *image = QImage(size, QImage::Format_RGB32);
-      if (!scaler || image->isNull()) {
+      auto image = convertedImages->acquire(output.reusedConversion);
+      if (!scaler || image.isNull()) {
         output.error = QStringLiteral("Could not allocate the decoded window image");
         av_frame_unref(frame);
         return output;
@@ -255,17 +302,17 @@ struct VideoDecoder::Impl
       sws_setColorspaceDetails(
           scaler, coefficients, frame->color_range == AVCOL_RANGE_JPEG, coefficients, 1, 0, 1 << 16, 1 << 16
       );
-      std::array<unsigned char *, 4> outputPlanes{image->bits(), nullptr, nullptr, nullptr};
-      std::array<int, 4> outputStrides{static_cast<int>(image->bytesPerLine()), 0, 0, 0};
+      std::array<unsigned char *, 4> outputPlanes{image.bits(), nullptr, nullptr, nullptr};
+      std::array<int, 4> outputStrides{static_cast<int>(image.bytesPerLine()), 0, 0, 0};
       const int rows = sws_scale(
           scaler, pixels->data, pixels->linesize, 0, pixels->height, outputPlanes.data(), outputStrides.data()
       );
       av_frame_unref(frame);
-      if (rows != image->height()) {
+      if (rows != image.height()) {
         output.error = QStringLiteral("Video conversion produced an incomplete image");
         return output;
       }
-      output.image = *image;
+      output.image = std::move(image);
     }
   }
 };

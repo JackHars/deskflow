@@ -4,6 +4,7 @@
  */
 #include "GnomeProviderConfig.h"
 #include "CaptureRate.h"
+#include "DirectLink.h"
 #include "UniqueJson.h"
 
 #include <QFile>
@@ -63,10 +64,10 @@ GnomeProviderConfig GnomeProviderConfig::load(const QString &path)
   );
   requireUniqueJsonKeys(bytes);
   const auto object = document.object();
-  static const QSet<QString> fields{"version",   "viewerExecutable", "connect",
-                                    "port",      "identity",         "peerPin",
-                                    "screen",    "exportWindow",     "shareClipboardText",
-                                    "captureFps"};
+  static const QSet<QString> fields{"version",    "viewerExecutable", "connect",
+                                    "port",       "identity",         "peerPin",
+                                    "screen",     "exportWindow",     "shareClipboardText",
+                                    "captureFps", "sourceAddress"};
   for (auto it = object.begin(); it != object.end(); ++it)
     require(fields.contains(it.key()), "Unknown GNOME provider configuration field");
   require(integer(object, "version", 0, 1, 1) == 1, "GNOME provider configuration requires version 1");
@@ -110,6 +111,11 @@ GnomeProviderConfig GnomeProviderConfig::load(const QString &path)
       "--screen",
       QString::number(integer(object, "screen", 0, 0, 63))
   };
+  if (object.contains("sourceAddress")) {
+    const auto source = field(object, "sourceAddress", 15);
+    require(validDirectLink(source, host), "GNOME wired connection requires distinct unicast IPv4 addresses");
+    result.m_arguments.append({"--source-address", source});
+  }
   if (object.contains("exportWindow")) {
     const auto window = field(object, "exportWindow", 10).toLatin1();
     std::uint32_t id = 0;

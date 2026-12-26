@@ -3,12 +3,14 @@
  * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
  */
 #include "Transport.h"
+#include "DirectLink.h"
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QNetworkProxy>
 #include <QPointer>
 #include <QProcess>
 #include <QSslConfiguration>
@@ -16,6 +18,7 @@
 #include <QTemporaryFile>
 #include <QUuid>
 #include <algorithm>
+#include <cstddef>
 #include <limits>
 #ifdef Q_OS_MACOS
 #include <Security/Security.h>
@@ -24,6 +27,11 @@
 #endif
 #ifndef Q_OS_WIN
 #include <sys/stat.h>
+#endif
+#ifdef Q_OS_LINUX
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 #endif
 
 namespace deskflow::windowshare {
@@ -212,6 +220,10 @@ Channel::Channel(Identity identity, QByteArray peerPin, QObject *parent) : QObje
   // this media connection. Do not hold them for Nagle/delayed-ACK batching.
   // Apply after the native socket exists, including accepted descriptors.
   connect(&m_socket, &QSslSocket::connected, this, [this] {
+    if (!m_source.isNull() && m_socket.localAddress() != m_source) {
+      finishClose("Viewer connection lost its wired source address", CloseCause::Local, true);
+      return;
+    }
     m_socket.setSocketOption(QAbstractSocket::LowDelayOption, 1);
   });
   connect(&m_socket, &QSslSocket::sslErrors, this, [this](const QList<QSslError> &errors) {
@@ -383,6 +395,20 @@ bool Channel::authenticated() const
 {
   return authenticatedPeerObservation().has_value();
 }
+std::optional<quint32> Channel::tcpRoundTripUs() const
+{
+#ifdef Q_OS_LINUX
+  if (!authenticated())
+    return {};
+  tcp_info info{};
+  socklen_t size = sizeof(info);
+  const auto fd = m_socket.socketDescriptor();
+  if (fd >= 0 && getsockopt(int(fd), IPPROTO_TCP, TCP_INFO, &info, &size) == 0 &&
+      size >= offsetof(tcp_info, tcpi_rtt) + sizeof(info.tcpi_rtt) && info.tcpi_rtt)
+    return info.tcpi_rtt;
+#endif
+  return {};
+}
 bool Channel::fresh()
 {
   if (m_closed || !m_started)
@@ -490,10 +516,25 @@ void Channel::read()
   if (!m_closed && m_socket.bytesAvailable() != 0)
     scheduleRead();
 }
-void Channel::connectTo(const QString &host, quint16 port)
+void Channel::connectTo(const QString &host, quint16 port, const QHostAddress &source)
 {
-  if (beginConnection())
+  if (!beginConnection())
+    return;
+  if (source.isNull()) {
     m_socket.connectToHostEncrypted(host, port);
+    return;
+  }
+  if (!unicastIPv4(source)) {
+    finishClose("Expected an explicit wired IPv4 address", CloseCause::Local, true);
+    return;
+  }
+  m_source = source;
+  m_socket.setProxy(QNetworkProxy::NoProxy);
+  if (!m_socket.bind(source, 0)) {
+    finishClose("Cannot bind the viewer to its wired address", CloseCause::Local, true);
+    return;
+  }
+  m_socket.connectToHostEncrypted(host, port, QIODevice::ReadWrite, QAbstractSocket::IPv4Protocol);
 }
 void Channel::accept(qintptr descriptor)
 {

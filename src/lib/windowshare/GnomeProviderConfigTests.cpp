@@ -97,6 +97,26 @@ void arguments()
   check(config.viewerArguments() == expected, "Fixed viewer arguments differ");
   check(!config.viewerArguments().contains("--share-clipboard-text"), "default viewer configuration enabled clipboard");
   check(!config.viewerArguments().contains("--capture-fps"), "absent capture rate must retain the local app default");
+  auto wired = fixture.valid;
+  wired.insert("sourceAddress", "192.0.2.2");
+  const auto bound = fixture.load(wired);
+  check(
+      bound.viewerArguments() == expected + QStringList{"--source-address", "192.0.2.2"} &&
+          bound.peerFingerprint() == config.peerFingerprint(),
+      "Wired viewer must bind the exact approved local source without changing trust"
+  );
+  for (const auto &invalid :
+       {"", "bad", "::1", "0.0.0.0", "127.0.0.1", "255.255.255.255", "224.1.1.1", "192.0.2.1", "192.0.2.02",
+        "192.0.2.2 "}) {
+    auto malformed = wired;
+    malformed.insert("sourceAddress", invalid);
+    fixture.deny(malformed);
+    malformed = wired;
+    malformed.insert(
+        "connect", invalid == QStringLiteral("192.0.2.1") ? QStringLiteral("192.0.2.2") : QString(invalid)
+    );
+    fixture.deny(malformed);
+  }
   for (const auto rate : {30, 60}) {
     auto object = fixture.valid;
     object.insert("captureFps", rate);

@@ -6,6 +6,7 @@
 #include "AuthenticatedPeerObservation.h"
 #include "Core.h"
 #include <QByteArray>
+#include <QHostAddress>
 #include <QJsonObject>
 #include <QObject>
 #include <QSslCertificate>
@@ -55,12 +56,14 @@ public:
   ~Channel() override;
   // Each instance owns exactly one connection attempt. Reuse is terminal;
   // reconnect with a new Channel and a new authenticated ticket incarnation.
-  void connectTo(const QString &host, quint16 port);
+  void connectTo(const QString &host, quint16 port, const QHostAddress &source = {});
   void accept(qintptr descriptor);
   bool send(MessageType type, const QJsonObject &object = {}, std::uint64_t session = 0, std::uint64_t epoch = 0);
   bool sendFrame(std::uint64_t session, std::uint64_t epoch, std::uint64_t geometry, const QByteArray &frame);
   bool readyForFrame() const;
   bool authenticated() const;
+  // Passive kernel observation of the current authenticated TCP connection.
+  std::optional<quint32> tcpRoundTripUs() const;
   // Copying/reading this value does not renew its fixed read deadline.
   std::optional<AuthenticatedPeerObservation> authenticatedPeerObservation() const;
   void close(const QString &reason = QStringLiteral("Disconnected"), CloseCause cause = CloseCause::Local);
@@ -78,6 +81,7 @@ private:
   QString peerCertificateError() const;
   qint64 pendingOutput() const;
   QSslSocket m_socket;
+  QHostAddress m_source;
   QByteArray m_pin;
   Decoder m_decoder;
   SequenceGate m_sequences;

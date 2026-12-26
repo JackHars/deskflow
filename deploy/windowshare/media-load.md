@@ -45,8 +45,9 @@ build/media-load/windowshare-media-load --frame /absolute/private/new-frame.h264
 ```
 
 The tool validates an independent SPS/PPS/IDR and decodes its actual dimensions;
-it never labels the small default image 1080p. Limits are 2–16 streams, 1–60 fps,
-2–3660 seconds, one bounded access unit and at most 3840×2160 decoded pixels.
+it never labels the small default image 1080p. Limits are 1–16 streams for
+steady load, 2–16 for mixed, 1–60 fps, 2–3660 seconds, one bounded access
+unit and at most 3840×2160 decoded pixels (2160×3840 in portrait).
 The source frame SHA-256, dimensions and requested workload appear in the report.
 Record the tested executable's SHA-256 separately. Retain failed reports too.
 
@@ -64,6 +65,72 @@ Keep local builds, other test suites, debuggers and memory-inspection probes
 outside the declared steady collection. Retain any interference in the run
 record; do not discard a resulting failure or attribute it to a probe without
 evidence. Passive resource sampling remains part of the declared workload.
+
+## Wired video checks without a cable
+
+On a Mac, build `windowshare-encoder-tests` with the application tests.
+The default test sends generated moving bars through the production
+VideoToolbox settings, H.264 Annex B conversion and FFmpeg decoder. It
+checks output dimensions, two reference patches and forced recovery frames.
+Neither this test nor the optional commands below capture desktop pixels.
+
+```sh
+# Mac, using an integrated build
+build/integrated/bin/windowshare-encoder-tests --measure
+build/integrated/bin/windowshare-encoder-tests --samples /absolute/private/new-directory
+
+# Ubuntu, using the generated sample and the standalone media tool
+QT_SCALE_FACTOR=1.33333333333333 build/media-load/windowshare-media-load \
+  --duration 30 --streams 1 --fps 60 --scenario steady --retina \
+  --frame /absolute/private/new-directory/3840x2160.h264
+```
+
+`--measure` offers five seconds of precomputed synthetic frames at each
+target rate with the host's limit of three in flight. Compare completed
+frames with the total slots offered. Median and p95 times run from
+submission through conversion of the compressed output to Annex B. They
+exclude source capture, the network, decoding and presentation.
+
+`--samples` saves one independent keyframe per size for the viewer
+workload. Copy only the generated sample files to the receiver. The
+viewer repeats a selected keyframe over local TLS. This does not measure
+the throughput of a real cable or the cost of a live interframe stream.
+
+`--retina` adds synthetic Mac controls, rounded corners and a full-size
+client with two video pixels per logical source point. Its default fixture
+is 800×600 pixels. For other inputs use even dimensions of at least
+640×360. Verify the reported `viewer` dimensions and device pixel ratio.
+A UHD source becomes a 1920×1080-point window. At scale 4/3 the offscreen
+paint surface is 2560×1440. Repeat with `QT_SCALE_FACTOR=1` for 100%.
+
+For a source that hits the capture limit, supply the original size with
+`--source-size`. The harness checks the decoded dimensions against the
+Mac capture preset. For example, the Mac encoder's `3840x1598.h264` sample
+represents a 2517×1048-point client on a fractional-scale ultrawide.
+
+```sh
+QT_SCALE_FACTOR=1.33333333333333 build/media-load/windowshare-media-load \
+  --duration 35 --streams 1 --fps 60 --scenario steady --retina \
+  --source-size 2517x1048 --frame /absolute/private/new-directory/3840x1598.h264
+```
+
+To stress the receiver with more detail at about 64 Mbit/s, use the
+following independent test frame on the 32-thread Ubuntu fixture.
+The size varies with the x264 build and thread count. Multiply the
+reported `frameBytes` by 8 and the actual transmitted frame rate to
+calculate H.264 payload bits per second before TLS overhead.
+
+```sh
+ffmpeg -hide_banner -loglevel error -nostdin -f lavfi \
+  -i testsrc2=size=3840x2160:rate=1 -frames:v 1 -c:v libx264 -preset veryfast \
+  -tune zerolatency -crf 30 -pix_fmt yuv420p -f h264 /absolute/private/detail.h264
+QT_SCALE_FACTOR=1.33333333333333 build/media-load/windowshare-media-load \
+  --duration 35 --streams 1 --fps 60 --scenario steady --retina \
+  --frame /absolute/private/detail.h264
+```
+
+For measurements on the actual connection see
+[checking live video quality](seamless-profile.md#checking-live-video-quality).
 
 ## Workload and result contract
 
@@ -143,13 +210,14 @@ so FFmpeg's native-endian RGB32 maps directly to Qt's RGB32 paint format, avoidi
 the extra RGBA conversion observed in the Mac profile. See the
 [Qt image-format contract](https://doc.qt.io/qt-6/qimage.html#Format-enum).
 
-The production decoder reuses up to three conversion images only while no
-returned result or Viewer still shares them. Retained conversion storage is
-capped at 32 MiB per decoder; larger formats or an occupied cache use an
-uncached image. Reset and dimension changes release the cache's references
-without invalidating images already handed to the GUI. This reduces repeated
-1080p allocation churn without overwriting in-flight frames or increasing the
-existing pending-frame allowance.
+The production decoder recycles conversion storage only after the last
+reference to a returned image is released. The idle pool retains at most
+three images and 32 MiB per decoder. It fits two 2560×1600 buffers or one
+UHD buffer. Larger formats bypass the pool. In-flight and displayed frames
+remain owned by their consumers. Reset and dimension changes retire the
+old pool without invalidating those images. `reusedConversions` counts
+decoded results that reused idle storage. The pending-frame allowance is
+unchanged.
 
 Use [resource-soak.md](resource-soak.md) for passive per-process samples and
 the fixed resource budget report. Use [h11-evidence.md](h11-evidence.md) for the

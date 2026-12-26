@@ -310,6 +310,18 @@ bool unchanged(const std::vector<DisplaySnapshot> &displays, CGDirectDisplayID o
 }
 #endif
 
+bool modeMatches(CGDirectDisplayID display, HoldingDisplayMode mode)
+{
+  CGDisplayModeRef actual = CGDisplayCopyDisplayMode(display);
+  if (!actual)
+    return false;
+  const bool matches = CGDisplayModeGetWidth(actual) == mode.width && CGDisplayModeGetHeight(actual) == mode.height &&
+                       CGDisplayModeGetPixelWidth(actual) == mode.width * mode.scale &&
+                       CGDisplayModeGetPixelHeight(actual) == mode.height * mode.scale;
+  CGDisplayModeRelease(actual);
+  return matches;
+}
+
 Rect asRect(CGRect bounds)
 {
   return {bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height};
@@ -401,8 +413,7 @@ struct HoldingDisplay::Impl : QObject
   }
 #endif
   CGDirectDisplayID id = kCGNullDirectDisplay;
-  unsigned width = 0;
-  unsigned height = 0;
+  HoldingDisplayMode mode{};
 };
 
 HoldingDisplay::HoldingDisplay() : m_impl(std::make_unique<Impl>())
@@ -425,11 +436,12 @@ bool HoldingDisplay::supported(QString *reason)
   }
 }
 
-bool HoldingDisplay::create(QString *error, unsigned width, unsigned height)
+bool HoldingDisplay::create(QString *error, HoldingDisplayMode requestedMode)
 {
+  const auto [width, height, scale] = requestedMode;
   lifecycleDiagnostic(
       "Holding display", "create", "started", "Create and verify the hidden display",
-      {{"width", qint64(width)}, {"height", qint64(height)}}
+      {{"width", qint64(width)}, {"height", qint64(height)}, {"scale", qint64(scale)}}
   );
   if (error) {
     error->clear();
@@ -438,7 +450,7 @@ bool HoldingDisplay::create(QString *error, unsigned width, unsigned height)
     return fail(error, QStringLiteral("Holding-display creation must run on the host's main thread."));
   }
   if (available()) {
-    if (width != m_impl->width || height != m_impl->height)
+    if (requestedMode != m_impl->mode)
       return fail(error, QStringLiteral("Restore exported windows before changing the holding-display mode."));
     lifecycleDiagnostic("Holding display", "create", "completed", "Existing holding display remains valid");
     return true;
@@ -451,8 +463,8 @@ bool HoldingDisplay::create(QString *error, unsigned width, unsigned height)
   if (previousOwner) {
     return fail(error, QStringLiteral("The holding display was lost; restore exported windows before recreating it."));
   }
-  if (width < 640 || height < 480 || width > 8192 || height > 8192 || width % 2 || height % 2) {
-    return fail(error, QStringLiteral("Holding-display dimensions must be even and between 640x480 and 8192x8192."));
+  if (!requestedMode.valid()) {
+    return fail(error, QStringLiteral("Unsupported holding-display dimensions or pixel scale."));
   }
 
 #ifndef DESKFLOW_HOLDING_DISPLAY_HELPER
@@ -468,7 +480,7 @@ bool HoldingDisplay::create(QString *error, unsigned width, unsigned height)
         done = true;
         loop.quit();
       },
-      width, height
+      requestedMode
   );
   if (!done)
     loop.exec();
@@ -501,8 +513,8 @@ bool HoldingDisplay::create(QString *error, unsigned width, unsigned height)
       [descriptor setProductID:virtualDisplayProduct];
       [descriptor setSerialNum:virtualDisplaySerial];
       [descriptor setSerialNumber:virtualDisplaySerial];
-      [descriptor setMaxPixelsWide:width];
-      [descriptor setMaxPixelsHigh:height];
+      [descriptor setMaxPixelsWide:width * scale];
+      [descriptor setMaxPixelsHigh:height * scale];
       [descriptor setSizeInMillimeters:CGSizeMake(25.4 * width / 110.0, 25.4 * height / 110.0)];
       [descriptor setRedPrimary:CGPointMake(0.64, 0.33)];
       [descriptor setGreenPrimary:CGPointMake(0.30, 0.60)];
@@ -522,7 +534,7 @@ bool HoldingDisplay::create(QString *error, unsigned width, unsigned height)
       if (!mode || !settings) {
         return fail(error, QStringLiteral("macOS refused virtual-display settings; source windows stay visible."));
       }
-      [settings setHiDPI:0];
+      [settings setHiDPI:scale == 2 ? 1U : 0U];
       [settings setRotation:0];
       [settings setModes:@[ mode ]];
       if (![display applySettings:settings]) {
@@ -592,21 +604,14 @@ bool HoldingDisplay::create(QString *error, unsigned width, unsigned height)
           );
         }
       }
-      CGDisplayModeRef actualMode = CGDisplayCopyDisplayMode(id);
-      const bool correctMode =
-          actualMode && CGDisplayModeGetWidth(actualMode) == width && CGDisplayModeGetHeight(actualMode) == height;
-      if (actualMode) {
-        CGDisplayModeRelease(actualMode);
-      }
-      if (!correctMode) {
+      if (!modeMatches(id, requestedMode)) {
         return fail(
             error, QStringLiteral("The active holding-display mode could not be verified; source windows stay visible.")
         );
       }
       m_impl->display = display;
       m_impl->id = id;
-      m_impl->width = width;
-      m_impl->height = height;
+      m_impl->mode = requestedMode;
       lifecycleDiagnostic(
           "Holding display", "create", "completed", "Helper retained verified hidden display",
           {{"displayId", qint64(id)}}
@@ -622,13 +627,14 @@ bool HoldingDisplay::create(QString *error, unsigned width, unsigned height)
 #endif
 }
 
-void HoldingDisplay::createAsync(std::function<void(bool, QString)> completion, unsigned width, unsigned height)
+void HoldingDisplay::createAsync(std::function<void(bool, QString)> completion, HoldingDisplayMode requestedMode)
 {
 #ifdef DESKFLOW_HOLDING_DISPLAY_HELPER
   QString reason;
-  const bool success = create(&reason, width, height);
+  const bool success = create(&reason, requestedMode);
   completion(success, reason);
 #else
+  const auto [width, height, scale] = requestedMode;
   const auto rejected = [&](const QString &reason) {
     lifecycleDiagnostic("Holding display", "create", "failed", reason);
     completion(false, reason);
@@ -637,19 +643,19 @@ void HoldingDisplay::createAsync(std::function<void(bool, QString)> completion, 
     rejected("Holding-display creation must run on the host's main thread");
     return;
   }
-  if (width < 640 || height < 480 || width > 8192 || height > 8192 || width % 2 || height % 2) {
-    rejected("Holding-display dimensions must be even and between 640x480 and 8192x8192");
+  if (!requestedMode.valid()) {
+    rejected("Unsupported holding-display dimensions or pixel scale");
     return;
   }
   if (m_impl->startup && m_impl->startup->pending()) {
-    if (width != m_impl->width || height != m_impl->height)
+    if (requestedMode != m_impl->mode)
       rejected("A different holding-display mode is already being prepared");
     else
       m_impl->completions.push_back(std::move(completion));
     return;
   }
   if (available()) {
-    if (width != m_impl->width || height != m_impl->height)
+    if (requestedMode != m_impl->mode)
       rejected("Restore exported windows before changing the holding-display mode");
     else
       completion(true, {});
@@ -680,10 +686,9 @@ void HoldingDisplay::createAsync(std::function<void(bool, QString)> completion, 
   }
   lifecycleDiagnostic(
       "Holding display", "create", "started", "Create hidden display without blocking native events",
-      {{"width", qint64(width)}, {"height", qint64(height)}}
+      {{"width", qint64(width)}, {"height", qint64(height)}, {"scale", qint64(scale)}}
   );
-  m_impl->width = width;
-  m_impl->height = height;
+  m_impl->mode = requestedMode;
   m_impl->response.clear();
   m_impl->replied = false;
   m_impl->completions.push_back(std::move(completion));
@@ -720,7 +725,7 @@ void HoldingDisplay::createAsync(std::function<void(bool, QString)> completion, 
           stopOwnedHelper(*m_impl->helper);
           m_impl->helper.reset();
           m_impl->id = 0;
-          m_impl->width = m_impl->height = 0;
+          m_impl->mode = {};
         }
         lifecycleDiagnostic(
             "Holding display", "create", success ? "completed" : "failed",
@@ -795,7 +800,7 @@ void HoldingDisplay::createAsync(std::function<void(bool, QString)> completion, 
     return;
   }
   m_impl->notifications = true;
-  helper->start(path, {"--owned-stdio", QString::number(width), QString::number(height)});
+  helper->start(path, {"--owned-stdio", QString::number(width), QString::number(height), QString::number(scale)});
 #endif
 }
 
@@ -826,12 +831,14 @@ std::optional<HoldingResizeDisplay> HoldingDisplay::verifiedSnapshot(QString *re
   const CGRect bounds = CGDisplayBounds(m_impl->id);
   if (!asRect(bounds).valid())
     return unavailable("The holding display bounds are invalid");
-  if (bounds.size.width != m_impl->width || bounds.size.height != m_impl->height)
+  if (bounds.size.width != m_impl->mode.width || bounds.size.height != m_impl->mode.height)
     return unavailable(QStringLiteral("The holding display size is %1x%2; expected %3x%4")
                            .arg(bounds.size.width)
                            .arg(bounds.size.height)
-                           .arg(m_impl->width)
-                           .arg(m_impl->height));
+                           .arg(m_impl->mode.width)
+                           .arg(m_impl->mode.height));
+  if (m_impl->mode.scale == 2 && !modeMatches(m_impl->id, m_impl->mode))
+    return unavailable("The holding display does not have the requested 2x backing pixels");
 #ifndef DESKFLOW_HOLDING_DISPLAY_HELPER
   // WindowServer can briefly report the right size at a transitional origin
   // (observed on macOS: y=-1 before the requested y=0). Keep native display
@@ -874,8 +881,7 @@ void HoldingDisplay::shutdown()
     m_impl->startup->cancel();
   m_impl->completions.clear();
   m_impl->id = kCGNullDirectDisplay;
-  m_impl->width = 0;
-  m_impl->height = 0;
+  m_impl->mode = {};
   if (m_impl->helper) {
     stopOwnedHelper(*m_impl->helper);
     m_impl->helper.reset();
@@ -888,8 +894,7 @@ void HoldingDisplay::shutdown()
   // command-line callers that do not have AppKit's per-iteration pool.
   @autoreleasepool {
     m_impl->id = kCGNullDirectDisplay;
-    m_impl->width = 0;
-    m_impl->height = 0;
+    m_impl->mode = {};
     m_impl->display = nil;
   }
 #endif

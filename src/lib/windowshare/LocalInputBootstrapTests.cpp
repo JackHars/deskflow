@@ -134,6 +134,8 @@ void hostArguments()
     const QStringList valid{"core-input-fd", "enable-seamless", "listen", "identity", "peer-pin", "journal"};
     host.validateOptions(valid);
     host.validateOptions(valid + QStringList{"capture-fps"});
+    host.validateOptions(valid + QStringList{"holding-display", "capture-fps", "retina"});
+    denied([&] { host.validateOptions(valid + QStringList{"retina", "retina"}); });
     denied([&] { host.validateOptions(valid + QStringList{"input-evidence-config"}); });
     denied([&] { host.validateOptions(valid + QStringList{"capture-fps", "capture-fps"}); });
     auto clipboard = valid;
@@ -203,6 +205,21 @@ void configurations()
   );
   check(!arguments.contains("--share-clipboard-text"), "default host configuration enabled clipboard access");
   check(!arguments.contains("--capture-fps"), "absent host capture rate must retain the app default");
+  auto wired = valid;
+  wired["retina"] = true;
+  wired["captureFps"] = 60;
+  write(QJsonDocument(wired).toJson());
+  denied([&] { LocalInputHostConfiguration::load(path); });
+  wired["holdingDisplay"] = true;
+  write(QJsonDocument(wired).toJson());
+  auto retina = LocalInputHostConfiguration::load(path);
+  auto expectedWired = arguments;
+  expectedWired.insert(expectedWired.indexOf("--headless"), "--holding-display");
+  expectedWired.append({"--capture-fps", "60", "--retina"});
+  check(
+      retina.hostArguments() == expectedWired && !retina.peerPolicy().windowSharePeer(unknown),
+      "Retina capture must retain the holding display, frame rate and input policy"
+  );
   for (const auto rate : {30, 60}) {
     auto configured = valid;
     configured.insert("captureFps", rate);
@@ -247,6 +264,8 @@ void configurations()
       {"journal", QString("/tmp/a") + QChar(0) + "b"},
       {"headless", "true"},
       {"holdingDisplay", 1},
+      {"retina", "true"},
+      {"retina", 0},
       {"shareClipboardText", 1},
       {"shareClipboardText", "true"},
       {"shareClipboardText", QJsonValue{}},

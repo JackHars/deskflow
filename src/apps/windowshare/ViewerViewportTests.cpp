@@ -1347,6 +1347,8 @@ int bootstrapChild(int argc, char **argv)
     const QStringList valid{"gnome-viewport-fd", "enable-seamless", "headless", "connect", "identity", "peer-pin"};
     bootstrap.validateOptions(valid);
     bootstrap.validateOptions(valid + QStringList{"capture-fps"});
+    bootstrap.validateOptions(valid + QStringList{"source-address"});
+    rejects([&] { bootstrap.validateOptions(valid + QStringList{"source-address", "source-address"}); });
     rejects([&] { bootstrap.validateOptions(valid + QStringList{"capture-fps", "capture-fps"}); });
     bootstrap.validateOptions(valid + QStringList{"share-clipboard-text"});
     rejects([&] { bootstrap.validateOptions(valid + QStringList{"share-clipboard-text", "share-clipboard-text"}); });
