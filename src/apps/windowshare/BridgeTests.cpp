@@ -28,6 +28,9 @@ std::function<void(NativeHost &, std::uint64_t, std::uint64_t)> keyframeReply;
 bool automaticNative = false;
 int nativeRefreshes = 0, nativeReleases = 0, nativeRestores = 0;
 int nativeDragPreparations = 0, nativeDragCancellations = 0;
+int nativeDisplayRequests = 0, nativeGripRequests = 0;
+std::optional<WindowDragBinding> nativeTopDrag;
+bool nativeGripAvailable = false;
 QVector<QJsonObject> nativeInputs;
 QSet<int> nativeHeldKeys;
 QSet<int> nativeHeldButtons;
@@ -77,6 +80,10 @@ bool NativeHost::recover()
 void NativeHost::setHoldingDisplayEnabled(bool)
 {
 }
+void NativeHost::prepareWindowDragDisplay()
+{
+  ++nativeDisplayRequests;
+}
 void NativeHost::setWindowFamiliesEnabled(bool)
 {
 }
@@ -105,10 +112,23 @@ void NativeHost::exportWindow(std::uint32_t id)
 void NativeHost::observeWindowPointer(const LocalWindowPointer &)
 {
 }
-std::optional<Owner> NativeHost::prepareWindowDrag(const WindowDragBinding &)
+std::optional<Owner> NativeHost::prepareWindowDrag(const WindowDragBinding &binding)
 {
   ++nativeDragPreparations;
+  if (binding == nativeTopDrag)
+    return Owner{91, 2};
   return {};
+}
+std::optional<std::int32_t> NativeHost::topWindowGripY(const WindowDragBinding &binding) const
+{
+  if (binding == nativeTopDrag)
+    return 42;
+  return {};
+}
+bool NativeHost::retainTopWindowGrip(const WindowDragBinding &binding)
+{
+  ++nativeGripRequests;
+  return binding == nativeTopDrag && nativeGripAvailable;
 }
 bool NativeHost::releaseWindowDrag(const WindowDragBinding &, const WindowDragRelease &)
 {
@@ -441,6 +461,17 @@ struct BridgeTestAccess
   static void dragCapable(Bridge &bridge, bool capable)
   {
     bridge.m_windowDragCapable = capable;
+  }
+  static void topDrag(Bridge &bridge, bool capable)
+  {
+    bridge.m_windowDragMotionCapable = capable;
+    bridge.m_dragAnchors[91] = QPointF(0.5, 0.04);
+  }
+  static void acknowledgeTopDrag(Bridge &bridge)
+  {
+    const auto &current = bridge.m_hostDrag.value();
+    const WindowDragPreviewReply paint{current.command, true, QRect(20, 30, 640, 480), 9, 1};
+    bridge.receiveHost({MessageType::WindowDrag, 91, 2, 1, jsonBytes(windowDragPreviewJson(paint))});
   }
   static void returnFixture(Bridge &bridge)
   {
@@ -1718,6 +1749,52 @@ void windowDragPreparationBinding(const Identity &hostIdentity, const Identity &
       "Disconnected peer cannot reuse a prior drag binding"
   );
 }
+void topDragGrip(const Identity &hostIdentity, const Identity &viewerIdentity)
+{
+  for (const bool retain : {false, true}) {
+    KeyboardFixture fixture(hostIdentity, viewerIdentity);
+    auto &host = fixture.host;
+    const auto peer = host.authenticatedPeerObservation();
+    check(peer && peer->live(), "Authenticated drag peer");
+    const WindowDragBinding drag{17, peer->ticket().incarnation(), 9, 3, 211, 1000, 812, 516};
+    const auto displays = nativeDisplayRequests;
+    BridgeTestAccess::topDrag(host, false);
+    host.prepareWindowDragDisplay();
+    check(nativeDisplayRequests == displays, "No idle display without motion capability");
+    BridgeTestAccess::topDrag(host, true);
+    host.prepareWindowDragDisplay();
+    check(nativeDisplayRequests == displays + 1, "Paired motion session can prepare an empty display");
+    nativeTopDrag = drag;
+    nativeGripAvailable = retain;
+    const auto grips = nativeGripRequests, cancellations = nativeDragCancellations;
+    LocalWindowDrag command;
+    command.side = WindowDragEdgeSide::Top;
+    command.sequence = 218;
+    command.destinationX = 400;
+    command.destinationY = 899;
+    check(!host.topWindowGripY(drag), "No grip without a prepared drag");
+    check(host.prepareWindowDrag(drag, command) && host.topWindowGripY(drag) == 42, "Exact top grip was lost");
+    command.kind = LocalWindowDrag::Kind::Hold;
+    host.moveWindowDrag(drag, command);
+    check(nativeGripRequests == grips, "A hold before paint cannot adjust the native grip");
+    BridgeTestAccess::acknowledgeTopDrag(host);
+    auto wrong = drag;
+    ++wrong.pressSequence;
+    host.moveWindowDrag(wrong, command);
+    check(nativeGripRequests == grips && !host.topWindowGripY(wrong), "Neither paint nor a foreign press can warp");
+    host.moveWindowDrag(drag, command);
+    host.moveWindowDrag(drag, command);
+    check(nativeGripRequests == grips + 1, "Only the first matched local hold can adjust the native grip");
+    check(
+        nativeDragCancellations == cancellations + !retain && bool(host.topWindowGripY(drag)) == retain,
+        "Loss of the native grip retires the preview"
+    );
+    if (retain)
+      host.cancelWindowDrag(drag);
+    nativeTopDrag.reset();
+    nativeGripAvailable = false;
+  }
+}
 void windowReturnLifecycle(const Identity &hostIdentity, const Identity &viewerIdentity)
 {
   // The Qt paint and TLS connection are real; native source/WindowServer
@@ -2942,6 +3019,7 @@ int main(int argc, char **argv)
     fullInputScopeSubstitution(hostIdentity, viewerIdentity);
     fullInputLegacyNegotiation(hostIdentity, viewerIdentity);
     windowDragPreparationBinding(hostIdentity, viewerIdentity);
+    topDragGrip(hostIdentity, viewerIdentity);
     windowReturnLifecycle(hostIdentity, viewerIdentity);
     keyboardReservation(hostIdentity, viewerIdentity);
     keyboardReservationInvalidation(hostIdentity, viewerIdentity);
