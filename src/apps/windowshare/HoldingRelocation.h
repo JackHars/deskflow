@@ -41,6 +41,10 @@ struct HoldingRelocationAccess
   std::function<std::optional<HoldingResizeDisplay>()> display;
   std::function<bool()> persist;
   std::function<void(HoldingPlacement, std::function<void(bool)>)> place;
+  // A native placer may finish with its own fresh, post-write observation.
+  // Deliver it directly in the final check's callback. A boolean write receipt
+  // can never take this path, and the owner/display checks still run below.
+  std::function<void(HoldingPlacement, WindowCompletion)> placeAndObserve;
 };
 struct HoldingRelocationResult
 {
@@ -72,7 +76,7 @@ inline void relocateHoldingWindow(
       callback(result);
   };
   if (!owner.session || !owner.epoch || !paintedGeometry || (!access.window && !access.observeWindow) ||
-      !access.display || !access.persist || !access.place) {
+      !access.display || !access.persist || bool(access.place) == bool(access.placeAndObserve)) {
     finish({Status::Refused, {}, "request"});
     return;
   }
@@ -90,18 +94,21 @@ inline void relocateHoldingWindow(
   // Suppress duplicate callbacks at each stage, including callbacks arriving
   // while a later asynchronous read is pending.
   const auto stage = std::make_shared<unsigned>(0);
-  const auto observe = [read = access.observeWindow, once, finish, stage](unsigned expected, auto complete) {
+  const auto receive = [once, finish, stage](unsigned expected, auto complete) {
+    return [once, finish, stage, expected, complete](std::optional<HoldingRelocationWindow> window) {
+      if (!*once || *stage != expected)
+        return;
+      ++*stage;
+      try {
+        complete(window);
+      } catch (...) {
+        finish({Status::Restore, {}, "callback-exception"});
+      }
+    };
+  };
+  const auto observe = [read = access.observeWindow, receive, finish](unsigned expected, auto complete) {
     try {
-      read([once, finish, stage, expected, complete](auto window) {
-        if (!*once || *stage != expected)
-          return;
-        ++*stage;
-        try {
-          complete(window);
-        } catch (...) {
-          finish({Status::Restore, {}, "callback-exception"});
-        }
-      });
+      read(receive(expected, complete));
     } catch (...) {
       finish({Status::Restore, {}, "callback-exception"});
     }
@@ -131,6 +138,23 @@ inline void relocateHoldingWindow(
       }
       const auto destination = fitInside(prepared->frame, display->bounds);
       const auto resize = destination.width != prepared->frame.width || destination.height != prepared->frame.height;
+      const auto verify = [=](const auto &after) {
+        if (!current(after)) {
+          finish({Status::Restore, {}, "after-placement"});
+          return;
+        }
+        if (after->frame.x < display->bounds.x || after->frame.y < display->bounds.y ||
+            after->frame.x + after->frame.width > display->bounds.x + display->bounds.width ||
+            after->frame.y + after->frame.height > display->bounds.y + display->bounds.height) {
+          finish({Status::Restore, {}, "containment"});
+          return;
+        }
+        finish({Status::Applied, after->frame});
+      };
+      if (access.placeAndObserve) {
+        access.placeAndObserve({destination, resize}, receive(2, verify));
+        return;
+      }
       access.place({destination, resize}, [=](bool placed) {
         if (!*once || *stage != 2)
           return;
@@ -139,19 +163,7 @@ inline void relocateHoldingWindow(
           finish({Status::Restore, {}, "native-placement"});
           return;
         }
-        observe(3, [=](const auto &after) {
-          if (!current(after)) {
-            finish({Status::Restore, {}, "after-placement"});
-            return;
-          }
-          if (after->frame.x < display->bounds.x || after->frame.y < display->bounds.y ||
-              after->frame.x + after->frame.width > display->bounds.x + display->bounds.width ||
-              after->frame.y + after->frame.height > display->bounds.y + display->bounds.height) {
-            finish({Status::Restore, {}, "containment"});
-            return;
-          }
-          finish({Status::Applied, after->frame});
-        });
+        observe(3, verify);
       });
     });
   });

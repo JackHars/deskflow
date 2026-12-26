@@ -131,6 +131,15 @@ public:
     m_scheduled = true;
     QMetaObject::invokeMethod(this, [this] { check(); }, Qt::QueuedConnection);
   }
+  // The post-read identity check can be the first observation of the
+  // compositor catching up to AX. Consume that transition once, only
+  // during a pending read. It requests a new probe, never success.
+  void compositorCaughtUp()
+  {
+    if (!m_reading || !withinDeadline() || std::exchange(m_compositorNotified, true))
+      return;
+    changed();
+  }
   void expire()
   {
     if (m_done)
@@ -263,6 +272,6 @@ private:
   std::size_t m_preparationIndex = 0;
   std::uint64_t m_readSerial = 0, m_actionSerial = 0;
   bool m_issued = false, m_scheduled = false, m_done = false, m_preparing = false, m_preparationReading = false,
-       m_reading = false, m_recheck = false, m_actionReading = false;
+       m_reading = false, m_recheck = false, m_actionReading = false, m_compositorNotified = false;
 };
 } // namespace deskflow::windowshare

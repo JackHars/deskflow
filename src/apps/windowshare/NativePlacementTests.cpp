@@ -5,6 +5,7 @@
 #include "AsyncNativeInspection.h"
 #include "DiagnosticWindowSnapshots.h"
 #include "HoldingRelocation.h"
+#include "NativeDragPreflight.h"
 #include "NativeInputWatchdog.h"
 #include "NativePlacementVerification.h"
 #if defined(__APPLE__)
@@ -849,6 +850,54 @@ void diagnosticWindowSnapshots()
   );
 }
 
+void compositorFollowup()
+{
+  for (int scenario = 0; scenario < 4; ++scenario) {
+    Gate::Clock::time_point now{};
+    std::vector<Gate::ObservationCompletion> reads;
+    int completions = 0;
+    bool accepted = false;
+    Gate gate(
+        Gate::AsyncProbe([&](Gate::ObservationCompletion complete) { reads.push_back(std::move(complete)); }),
+        [&](bool success, QString) {
+          ++completions;
+          accepted = success;
+        },
+        [&] { return now; }
+    );
+    gate.compositorCaughtUp();
+    gate.issued();
+    dispatch();
+    check(reads.size() == 1, "an early compositor observation cannot start a probe");
+    if (scenario == 1)
+      gate.cancel();
+    if (scenario == 2)
+      now += 3s;
+    gate.compositorCaughtUp();
+    gate.compositorCaughtUp();
+    dispatch();
+    check(reads.size() == 1 && !accepted, "a matching compositor frame cannot verify a pending AX read");
+    reads.front()(Gate::Observation::Pending, "old compositor frame");
+    dispatch();
+    if (scenario == 1 || scenario == 2) {
+      check(reads.size() == 1 && !accepted, "a late compositor update cannot revive an expired or cancelled move");
+      continue;
+    }
+    check(reads.size() == 2 && !completions, "the fresh frame must trigger exactly one asynchronous read");
+    gate.compositorCaughtUp();
+    if (scenario == 3) {
+      reads.back()(Gate::Observation::Pending, "display still moving");
+      dispatch();
+      check(reads.size() == 2 && !completions, "the compositor update cannot turn into a polling loop");
+      gate.changed();
+      dispatch();
+      check(reads.size() == 3, "real notifications must still wake a pending verification");
+    }
+    reads.back()(Gate::Observation::Verified, "fresh AX and WindowServer agreement");
+    check(accepted && completions == 1, "only the confirmed window can complete the transaction");
+  }
+}
+
 void transientReadback()
 {
   Fixture f;
@@ -1297,8 +1346,9 @@ struct RelocationFixture
   deskflow::windowshare::Rect destination;
   HoldingRelocationResult result;
   std::function<void(bool)> nativeComplete;
+  HoldingRelocationAccess::WindowCompletion confirmed;
   std::deque<HoldingRelocationAccess::WindowCompletion> reads;
-  void start(bool asynchronous = false)
+  void start(bool asynchronous = false, bool combined = false)
   {
     HoldingRelocationAccess access;
     access.window = [&]() -> std::optional<HoldingRelocationWindow> {
@@ -1317,6 +1367,16 @@ struct RelocationFixture
       resize = requested.resize;
       nativeComplete = std::move(complete);
     };
+    if (combined) {
+      access.place = {};
+      access.placeAndObserve = [&](HoldingPlacement requested, HoldingRelocationAccess::WindowCompletion complete) {
+        check(journal && !writes, "combined placement follows persistence exactly once");
+        ++writes;
+        destination = requested.destination;
+        resize = requested.resize;
+        confirmed = std::move(complete);
+      };
+    }
     relocateHoldingWindow({71, 2}, 9, std::move(access), [&](HoldingRelocationResult observed) {
       ++completions;
       result = observed;
@@ -1330,6 +1390,75 @@ struct RelocationFixture
     return complete;
   }
 };
+
+void singleEdgePreflight()
+{
+  using native::NativeDragPreflight;
+  const WindowDragBinding exact{1, 2, 3, 4, 5, 6, 7, 8, WindowDragDirection::Export};
+  for (int test = 0; test < 10; ++test) {
+    auto requested = exact;
+    if (test == 1)
+      ++requested.connection;
+    if (test == 2)
+      ++requested.drag;
+    if (test == 3)
+      ++requested.window;
+    if (test == 4)
+      ++requested.pressSequence;
+    if (test == 5)
+      requested.direction = WindowDragDirection::Return;
+    std::promise<bool> reply;
+    auto future = reply.get_future();
+    if (test == 9)
+      reply = std::promise<bool>{};
+    else
+      reply.set_value(test != 7);
+    const auto started = NativeDragPreflight::Clock::now() - (test == 8 ? 1s : 0s);
+    NativeDragPreflight checkOnce(exact, 11, std::move(future), started);
+    check(
+        checkOnce.consume(requested, test == 6 ? 12 : 11) == (test == 0),
+        "only a fresh successful read for the exact press, display and observer can proceed"
+    );
+    check(!checkOnce.consume(exact, 11), "a failed or completed permission read cannot be borrowed by another drag");
+  }
+}
+
+void finalPlacementObservation()
+{
+  using Status = HoldingRelocationResult::Status;
+  for (int change = 0; change < 9; ++change) {
+    RelocationFixture f;
+    f.start(true, true);
+    f.nextRead()(f.window);
+    check(f.writes == 0, "combined placement still requires an observation after the journal");
+    auto prepared = f.nextRead();
+    prepared(f.window);
+    prepared(std::nullopt);
+    check(f.writes == 1 && f.completions == 0 && f.confirmed, "a move is not a verified placement");
+    f.window.frame = f.destination;
+    if (change == 1)
+      ++f.window.owner.session;
+    if (change == 2)
+      ++f.window.owner.epoch;
+    if (change == 3)
+      ++f.window.geometry;
+    if (change == 4)
+      ++f.window.producedGeometry;
+    if (change == 5)
+      ++f.display.id;
+    if (change == 6)
+      ++f.display.bounds.y;
+    if (change == 7)
+      f.window.frame.x = f.display.bounds.x - 1;
+    f.confirmed(change == 8 ? std::nullopt : std::optional(f.window));
+    f.confirmed(change ? std::optional(f.window) : std::nullopt);
+    check(f.reads.empty() && f.writes == 1 && f.completions == 1, "one final observation ends the transaction");
+    check(
+        f.result.status == (change ? Status::Restore : Status::Applied),
+        "the final observation must still match the display, owned window and geometry"
+    );
+  }
+}
 
 void asynchronousWindowReads()
 {
@@ -1475,6 +1604,7 @@ int main(int argc, char **argv)
              std::pair{"asynchronous-placement-observation", &asynchronousPlacementObservation},
              std::pair{"asynchronous-placement-preparation", &asynchronousPlacementPreparation},
              std::pair{"diagnostic-window-snapshots", &diagnosticWindowSnapshots},
+             std::pair{"compositor-followup", &compositorFollowup},
              std::pair{"transient-readback", &transientReadback},
              std::pair{"absolute-deadline", &absoluteDeadline},
              std::pair{"native-authority-fences", &nativeAuthorityFences},
@@ -1482,6 +1612,8 @@ int main(int argc, char **argv)
              std::pair{"preparation-yields", &preparationYields},
              std::pair{"preparation-stops", &preparationStops},
              std::pair{"ownership-across-yield", &ownershipAcrossYield},
+             std::pair{"single-edge-preflight", &singleEdgePreflight},
+             std::pair{"final-placement-observation", &finalPlacementObservation},
              std::pair{"asynchronous-window-reads", &asynchronousWindowReads}
 #if defined(__APPLE__)
              ,

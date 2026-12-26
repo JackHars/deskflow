@@ -10,6 +10,7 @@
 #include "NativeAssociatedWindow.h"
 #include "NativeAttributeBatch_mac.h"
 #include "NativeCaptureTiming.h"
+#include "NativeDragPreflight.h"
 #include "NativeDragSlice_mac.h"
 #include "NativeHost.h"
 #include "NativeHostLifecycle.h"
@@ -940,15 +941,17 @@ bool placeReturnedWindow(
 class ObservedPlacement final : public std::enable_shared_from_this<ObservedPlacement>
 {
 public:
+  using WindowCompletion = HoldingRelocationAccess::WindowCompletion;
   ObservedPlacement(
       AXUIElementRef window, WindowIdentity expected, Rect destination, std::function<bool()> current,
-      std::function<bool()> nativeCurrent, std::function<void(bool)> completion
+      std::function<bool()> nativeCurrent, std::function<void(WindowCompletion)> confirm, WindowCompletion completion
   )
       : m_window(static_cast<AXUIElementRef>(CFRetain(window))),
         m_expected(std::move(expected)),
         m_destination(destination),
         m_current(std::move(current)),
         m_nativeCurrent(std::move(nativeCurrent)),
+        m_confirm(std::move(confirm)),
         m_verification(
             NativePlacementVerification::AsyncProbe(
                 [this](NativePlacementVerification::ObservationCompletion complete) { probe(std::move(complete)); }
@@ -958,7 +961,7 @@ public:
                   "Host", "source.holding.verify", success ? "completed" : "failed",
                   success ? "Fresh native frame verified" : reason, {{"windowId", qint64(m_expected.id)}}
               );
-              completion(success);
+              completion(success ? std::exchange(m_confirmed, std::nullopt) : std::nullopt);
             }
         )
   {
@@ -994,7 +997,8 @@ public:
     NativePlacementVerification::AsyncPreparations steps;
     // Both preflight reads require an unminimized source. Do not
     // rewrite unchanged attributes or resurrect a newly minimized app.
-    // Every actual write and the final readback retain their own checks.
+    // The move must be the last action. Its post-write check is also
+    // the fresh authority fence before the first geometry readback.
     if (resize)
       steps.emplace_back([this](auto complete) { placeAttribute(kAXSizeAttribute, "resize", complete); });
     steps.emplace_back([this](auto complete) { placeAttribute(kAXPositionAttribute, "move", complete); });
@@ -1072,8 +1076,14 @@ private:
   {
     Observation state = Observation::Invalid;
     QString reason;
+    std::optional<Rect> waitingForCompositor{};
   };
-  void observeAuthority(QString stage, PreparationCompletion complete)
+  struct AuthorityObservation
+  {
+    bool verified = false;
+    bool compositorCaughtUp = false;
+  };
+  void observeAuthority(QString stage, PreparationCompletion complete, std::optional<Rect> waitingForCompositor = {})
   {
     const auto keepAlive = shared_from_this();
     if (!m_verification.withinDeadline() || !m_current()) {
@@ -1091,12 +1101,14 @@ private:
         {{"stage", stage}, {"windowId", qint64(m_expected.id)}}
     );
     const bool accepted = m_authorityRead.request(
-        [expected = m_expected, stage] {
+        [expected = m_expected, stage, waitingForCompositor] {
           @autoreleasepool {
             const SlowOperationDiagnostic slow("Host", "source.holding.authority");
-            const auto native = identity(expected.id);
             const bool accessibility = AXIsProcessTrusted();
             const bool capture = CGPreflightScreenCaptureAccess();
+            // Read the WindowServer frame last. A move can become
+            // visible while the permission check is in progress.
+            const auto native = identity(expected.id);
             const bool verified =
                 native && native->pid == expected.pid && native->launch == expected.launch && accessibility && capture;
             lifecycleDiagnostic(
@@ -1111,15 +1123,17 @@ private:
                  {"accessibility", accessibility},
                  {"screenCapture", capture}}
             );
-            return verified;
+            return AuthorityObservation{
+                verified, verified && waitingForCompositor && closeEnough(*waitingForCompositor, native->frame)
+            };
           }
         },
-        [weak = weak_from_this(), stage, started, complete](std::optional<bool> observed) {
+        [weak = weak_from_this(), stage, started, complete](std::optional<AuthorityObservation> observed) {
           const auto self = weak.lock();
           if (!self)
             return;
           const bool verified = self->m_verification.observeAuthority(self->m_current, [&] {
-            return observed.value_or(false) && self->m_nativeCurrent();
+            return observed && observed->verified && self->m_nativeCurrent();
           });
           lifecycleDiagnostic(
               "Host", "source.holding.authority", verified ? "completed" : "failed",
@@ -1134,6 +1148,8 @@ private:
                         .count()
                 )}}
           );
+          if (verified && observed && observed->compositorCaughtUp)
+            self->m_verification.compositorCaughtUp();
           complete(verified);
         }
     );
@@ -1176,15 +1192,18 @@ private:
       lifecycleDiagnostic("Host", step, "started", "Write native window attribute");
       const auto status = AXUIElementSetAttributeValue(self->m_window.get(), name, value.get());
       lifecycleDiagnostic("Host", step, "observed", "Native attribute write returned", {{"axError", int(status)}});
-      // A write is never retried and is not proof of placement. Yield while
-      // freshly checking its exact identity, permissions and display again.
-      self->observeAuthority(operation + ".after", [name, complete](bool current) {
-        if (current && name == kAXPositionAttribute)
-          lifecycleDiagnostic(
-              "Host", "source.holding.place", "submitted", "Native frame requested; readback remains required"
-          );
-        complete(current);
-      });
+      // A write is never retried and is not proof of placement. After
+      // the last write the only possible next action is probe(), which
+      // runs a new identity, permissions and display check before reading.
+      // A resize still needs a separate fence before any further write.
+      if (name == kAXPositionAttribute) {
+        lifecycleDiagnostic(
+            "Host", "source.holding.place", "submitted", "Native frame requested; readback remains required"
+        );
+        complete(self->m_verification.withinDeadline() && self->m_current());
+        return;
+      }
+      self->observeAuthority(operation + ".after", std::move(complete));
     });
   }
   static void notification(AXObserverRef, AXUIElementRef window, CFStringRef name, void *context)
@@ -1234,10 +1253,13 @@ private:
                    {"axFrame", diagnosticRect(*actual)},
                    {"windowServerFrame", diagnosticRect(observed->frame)}}
               );
-              if (!closeEnough(*actual, observed->frame) || std::abs(actual->x - destination.x) >= 5 ||
-                  std::abs(actual->y - destination.y) >= 5)
+              if (std::abs(actual->x - destination.x) >= 5 || std::abs(actual->y - destination.y) >= 5)
                 return FrameObservation{
                     Observation::Pending, "Native source frame has not reached the requested position"
+                };
+              if (!closeEnough(*actual, observed->frame))
+                return FrameObservation{
+                    Observation::Pending, "Waiting for WindowServer to show the new AX frame", *actual
                 };
               return FrameObservation{Observation::Verified, "Native source position and visible state agree"};
             }
@@ -1246,6 +1268,38 @@ private:
             const auto self = weak.lock();
             if (!self)
               return;
+            if (observed && observed->state == Observation::Verified) {
+              // Finish the frame probe with the relocation's full, independent
+              // window inspection. It reads the exact identity, AX geometry,
+              // minimized state and both permissions again. No result crosses
+              // a later event-loop turn, and a slow read cannot renew the
+              // original verifier deadline or authorize another mutation.
+              if (!self->m_verification.withinDeadline() || !self->m_current()) {
+                complete(Observation::Invalid, "Source placement expired before confirmation");
+                return;
+              }
+              self->m_confirm([weak, complete](std::optional<HoldingRelocationWindow> window) {
+                const auto owner = weak.lock();
+                if (!owner)
+                  return;
+                const bool verified = owner->m_verification.observeAuthority(owner->m_current, [&] {
+                  return window && std::abs(window->frame.x - owner->m_destination.x) < 5 &&
+                         std::abs(window->frame.y - owner->m_destination.y) < 5 && owner->m_nativeCurrent();
+                });
+                if (verified)
+                  owner->m_confirmed = window;
+                lifecycleDiagnostic(
+                    "Host", "source.holding.verify.readback", verified ? "observed" : "failed",
+                    "Checked the final source frame, permissions and display together",
+                    {{"windowId", qint64(owner->m_expected.id)}, {"confirmed", verified}}
+                );
+                complete(
+                    verified ? Observation::Verified : Observation::Invalid,
+                    verified ? "Fresh native window confirmed" : "Final native window confirmation failed"
+                );
+              });
+              return;
+            }
             self->observeAuthority(
                 "readback.after",
                 [expected = self->m_expected, observed, complete](bool authorized) {
@@ -1259,7 +1313,8 @@ private:
                       {{"windowId", qint64(expected.id)}, {"observation", int(result.state)}}
                   );
                   complete(result.state, result.reason);
-                }
+                },
+                observed ? observed->waitingForCompositor : std::nullopt
             );
           }
       );
@@ -1272,6 +1327,8 @@ private:
   Rect m_destination;
   std::function<bool()> m_current;
   std::function<bool()> m_nativeCurrent;
+  std::function<void(WindowCompletion)> m_confirm;
+  std::optional<HoldingRelocationWindow> m_confirmed;
   struct Registration
   {
     std::weak_ptr<ObservedPlacement> owner;
@@ -1286,7 +1343,7 @@ private:
   };
   std::shared_ptr<Registration> m_registration;
   AsyncNativeInspection<std::shared_ptr<Registration>, NativePlacementVerification::maximumAgeMs> m_registrationRead;
-  AsyncNativeInspection<bool, NativePlacementVerification::maximumAgeMs> m_authorityRead;
+  AsyncNativeInspection<AuthorityObservation, NativePlacementVerification::maximumAgeMs> m_authorityRead;
   AsyncNativeInspection<FrameObservation, NativePlacementVerification::maximumAgeMs> m_frameRead;
   NativePlacementVerification m_verification;
 };
@@ -1990,6 +2047,18 @@ struct NativeHost::Impl
   bool resolvingTitlebar = false;
   std::uint64_t titlebarObservationRevision = 0;
   WindowDragTransaction::Clock::time_point titlebarDeadline;
+  std::shared_ptr<NativeDragPreflight> earlyPermission;
+  std::shared_ptr<NativeDragPreflight> startPermission(const WindowDragBinding &binding) const
+  {
+    const auto permission = std::make_shared<std::promise<bool>>();
+    auto check = std::make_shared<NativeDragPreflight>(binding, titlebarObservationRevision, permission->get_future());
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      @autoreleasepool {
+        permission->set_value(CGPreflightScreenCaptureAccess());
+      }
+    });
+    return check;
+  }
   QJsonArray recovery;
   InputLedger ledger;
   FocusLease focus;
@@ -4230,7 +4299,7 @@ struct NativeHost::Impl
   }
   void exportWindow(
       std::uint32_t id, unsigned attempt = 0, std::optional<WindowDragBinding> drag = std::nullopt,
-      std::future<bool> dragPermission = {}
+      std::shared_ptr<NativeDragPreflight> dragPermission = {}
   )
   {
     lifecycleDiagnostic(
@@ -4268,12 +4337,10 @@ struct NativeHost::Impl
     // Each drag brings one fresh read from this exact synchronous
     // preparation. Discard a late result, never borrow from another
     // attempt or extend the deadline to wait for a worker.
-    const bool canCapture =
-        drag ? dragPermission.valid() &&
-                   dragPermission.wait_for(std::chrono::milliseconds(120)) == std::future_status::ready &&
-                   dragPermission.get() && WindowDragTransaction::Clock::now() < titlebarDeadline &&
-                   lifecycle->current(admitted) && !destroying
-             : CGPreflightScreenCaptureAccess();
+    const bool canCapture = drag ? dragPermission && dragPermission->consume(*drag, titlebarObservationRevision) &&
+                                       WindowDragTransaction::Clock::now() < titlebarDeadline &&
+                                       lifecycle->current(admitted) && !destroying
+                                 : CGPreflightScreenCaptureAccess();
     const auto captureChecked = std::chrono::steady_clock::now();
     if (!canCapture || !AXIsProcessTrusted()) {
       error("Export requires Screen Recording and Accessibility permission");
@@ -5184,10 +5251,12 @@ struct NativeHost::Impl
           );
           return persisted;
         };
-        access.place = [this, current, layoutCurrent, sourceTransaction, placementStarted, window, guardFailed,
-                        expected](HoldingPlacement plan, std::function<void(bool)> complete) {
+        access.placeAndObserve = [this, current, layoutCurrent, sourceTransaction, placementStarted, window,
+                                  guardFailed, expected, confirm = access.observeWindow](
+                                     HoldingPlacement plan, HoldingRelocationAccess::WindowCompletion complete
+                                 ) {
           if (!current() || !sourceTransaction->attemptMutation()) {
-            complete(false);
+            complete(std::nullopt);
             return;
           }
           *placementStarted = true;
@@ -5195,7 +5264,7 @@ struct NativeHost::Impl
           const auto display = holding.verifiedSnapshot(&displayReason);
           if (!display) {
             guardFailed(displayReason);
-            complete(false);
+            complete(std::nullopt);
             return;
           }
           const auto placementCurrent = [this, current, layoutCurrent, display, guardFailed] {
@@ -5228,7 +5297,7 @@ struct NativeHost::Impl
           };
           auto placement = std::make_shared<ObservedPlacement>(
               window->get(), expected, plan.destination, [current] { return current() != nullptr; }, placementCurrent,
-              std::move(complete)
+              confirm, std::move(complete)
           );
           current()->placement = placement;
           placement->start(plan.resize);
@@ -6495,17 +6564,12 @@ std::optional<Owner> NativeHost::prepareWindowDrag(const WindowDragBinding &bind
       press->sequence != binding.pressSequence || press->sourceTime != binding.pressTime ||
       press->window != binding.window || press->eventNumber != binding.eventNumber)
     return std::nullopt;
-  // The edge and press are bound. The permission call may span several
-  // refreshes, so run it alongside the independent live title-bar and
-  // display reads. Only this stack frame can consume the result. Nothing
-  // about the window or the host is sent to the worker.
-  const auto permission = std::make_shared<std::promise<bool>>();
-  auto result = permission->get_future();
-  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-    @autoreleasepool {
-      permission->set_value(CGPreflightScreenCaptureAccess());
-    }
-  });
+  // The top grip and prepare callbacks run synchronously in the same
+  // admitted edge request. A different binding or observation cannot
+  // consume the read. Other edges start their own check here.
+  auto result = std::exchange(m_impl->earlyPermission, {});
+  if (!result)
+    result = m_impl->startPermission(binding);
   const auto retainedTitlebar = m_impl->titlebar;
   QString reason;
   const auto observed = retainedTitlebar->read(&reason);
@@ -6560,6 +6624,19 @@ std::optional<std::int32_t> NativeHost::earlyTopWindowGripY(const WindowDragBind
       press.sourceTime != binding.pressTime || press.window != binding.window ||
       press.eventNumber != binding.eventNumber || WindowDragTransaction::Clock::now() >= m_impl->titlebarDeadline)
     return {};
+  // Start the slow permission read alongside the very first native
+  // grip check. It has no effect on pointer ownership. A cancelled
+  // request discards its read on return to the event loop.
+  const auto pending = m_impl->startPermission(binding);
+  m_impl->earlyPermission = pending;
+  QMetaObject::invokeMethod(
+      m_impl->q,
+      [this, token = std::weak_ptr(pending)] {
+        if (m_impl->earlyPermission == token.lock())
+          m_impl->earlyPermission.reset();
+      },
+      Qt::QueuedConnection
+  );
   const auto title = m_impl->titlebar;
   const QPointer<const NativeHost> alive(this);
   const auto observed = title->read();
