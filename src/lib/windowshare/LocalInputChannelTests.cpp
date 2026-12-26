@@ -1594,6 +1594,25 @@ void windowDrag()
     wrong = drop;
     ++wrong.releaseTime;
     check(!gate.matchesReply(wrong), "Drop status substituted its original release");
+    // Consecutive edge entries can be retired on Core while the Host is
+    // still looking up the first window. Its in-flight cancellation is
+    // legitimate, but it must not reactivate any retired drag.
+    auto edge = begin;
+    for (int i = 0; i < 2; ++i) {
+      ++edge.drag;
+      ++edge.boundary;
+      check(gate.accept(edge), "Next held edge could not begin");
+      auto retired = edge;
+      retired.kind = LocalWindowDrag::Kind::Cancel;
+      check(gate.accept(retired), "Next held edge could not retire");
+    }
+    check(
+        gate.matchesReply(drop) && !gate.matchesReply(wrong) && !gate.accept(begin),
+        "A late response lost its exact binding across rapid edge re-entry"
+    );
+    auto substituted = drop;
+    ++substituted.window;
+    check(!gate.matchesReply(substituted), "A retired reply changed its source window");
     Fixture fixture("window-drag-drop");
     fixture.establish();
     unsigned statuses = 0;

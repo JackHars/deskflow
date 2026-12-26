@@ -107,7 +107,8 @@ public:
       }
     }
     if (value.kind == LocalWindowDrag::Kind::Cancel || value.kind == LocalWindowDrag::Kind::Finish) {
-      m_retired = value;
+      m_retired[m_nextRetired] = value;
+      m_nextRetired = (m_nextRetired + 1) % m_retired.size();
       m_current.reset();
     } else
       m_current = value;
@@ -115,18 +116,23 @@ public:
   }
   bool matchesReply(const LocalWindowDrag &value) const noexcept
   {
-    const auto &expected = m_current && m_current->drag == value.drag ? m_current : m_retired;
-    if (!expected || !validLocalWindowDrag(value) || !expected->sameDrag(value) || value.sequence > expected->sequence)
+    if (!validLocalWindowDrag(value))
       return false;
-    if (value.releaseSequence &&
-        (value.releaseSequence != expected->releaseSequence || value.releaseTime != expected->releaseTime))
-      return false;
-    return true;
+    const auto matches = [&](const LocalWindowDrag &expected) {
+      return expected.drag == value.drag && expected.sameDrag(value) && value.sequence <= expected.sequence &&
+             (!value.releaseSequence ||
+              (value.releaseSequence == expected.releaseSequence && value.releaseTime == expected.releaseTime));
+    };
+    return (m_current && matches(*m_current)) || std::any_of(m_retired.begin(), m_retired.end(), matches);
   }
 
 private:
   std::optional<LocalWindowDrag> m_current;
-  std::optional<LocalWindowDrag> m_retired;
+  // Several edges can retire while the peer is still resolving the first.
+  // This history is for validating late replies only. accept() still admits
+  // updates for exactly one current drag and rejects every retired ID.
+  std::array<LocalWindowDrag, 8> m_retired{};
+  std::size_t m_nextRetired = 0;
   std::uint64_t m_last = 0;
 };
 struct LocalWindowDragStatus
