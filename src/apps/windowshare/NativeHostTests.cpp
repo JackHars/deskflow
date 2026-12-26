@@ -27,6 +27,7 @@
 
 // Internal filesystem primitive; exercising it never enumerates native windows.
 namespace deskflow::windowshare::native {
+std::optional<Rect> returnWorkArea(Rect display, Rect cocoa, Rect visible);
 bool persistJournal(const QString &path, const QJsonArray &records, QString *diagnostic);
 bool targetedPointerAvailable();
 CGEventRef targetedPointerEvent(
@@ -55,6 +56,26 @@ void check(bool result, const char *message)
     ++failures;
     QTextStream(stderr) << "FAIL: " << message << '\n';
   }
+}
+void returnPreviewWorkArea()
+{
+  using namespace deskflow::windowshare;
+  const deskflow::windowshare::Rect screen{0, 0, 1440, 900};
+  const auto primary = native::returnWorkArea(screen, screen, {0, 79, 1440, 790});
+  check(primary && primary->y == 31 && primary->height == 790, "AppKit menu bar and bottom Dock are excluded");
+  if (primary) {
+    const auto first = fitInside({698, -8, 560, 334}, *primary);
+    const auto moved = fitInside({698, 215, 560, 334}, *primary);
+    check(first.x == 698 && first.y == 31 && moved.y == 215, "preview clears the menu bar and follows the grip");
+  }
+  const deskflow::windowshare::Rect secondary{-1600, -100, 1600, 1000};
+  const auto left = native::returnWorkArea(secondary, {-1600, 0, 1600, 1000}, {-1540, 0, 1540, 976});
+  check(left && left->x == -1540 && left->y == -76 && left->width == 1540, "secondary display uses local insets");
+  check(
+      !native::returnWorkArea(screen, secondary, screen) && !native::returnWorkArea(screen, screen, {}) &&
+          !native::returnWorkArea(screen, screen, {0, -1, 1440, 900}),
+      "stale, empty or off-screen work area refused"
+  );
 }
 void write(const QString &path, const QByteArray &bytes)
 {
@@ -941,6 +962,7 @@ void preparationCancellation()
 int main(int argc, char **argv)
 {
   QCoreApplication application(argc, argv);
+  returnPreviewWorkArea();
   exactWindowIdentity();
   targetedPointerConstruction();
   captureTiming();

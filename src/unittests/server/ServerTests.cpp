@@ -2759,6 +2759,57 @@ void ServerTests::windowDragEdge_configuredMappingsKeepLocalOwner()
   }
 }
 
+void ServerTests::windowDragEdge_remoteGrabOutlivesLocalButtonState()
+{
+  using namespace deskflow::windowshare;
+  for (const bool delayed : {false, true}) {
+    RoutingFixture f;
+    auto &server = *f.server;
+    QVERIFY(f.config.connect("first", Direction::Bottom, 0, 1, "primary", 0, 1));
+    QVERIFY(server.setConfig(f.config));
+    server.m_disableLockToComputer = false;
+    server.m_switchWaitDelay = delayed ? 0.01 : 0;
+    f.first->authenticate();
+    server.switchComputer(f.firstClient, 450, 998, false);
+    f.clear();
+    // A consumed macOS event can be absent from GetCurrentButtonState()
+    // while the paired Wayland client is still holding its original down.
+    f.platform->mouseHeld = false;
+    auto mailbox = std::make_shared<WindowDragEdgeMailbox>();
+    QVERIFY(server.setWindowDragEdgeMailbox(mailbox));
+    QVERIFY(server.setOriginalInputRoutes(std::make_shared<OriginalInputRoutes>()));
+    std::uint64_t sequence = 0;
+    const auto dispatch = [&](EventTypes type, void *data) {
+      return f.events.dispatchEvent(Event(
+          type, f.primary.getEventTarget(), data, Event::EventFlags::DontFreeData, OriginalInputStamp{91, ++sequence, 1}
+      ));
+    };
+    IPlatformComputer::ButtonInfo button(1, 0);
+    IPlatformComputer::MotionInfo point{0, 6};
+    QVERIFY(dispatch(EventTypes::PrimaryComputerButtonDown, &button));
+    QCOMPARE(f.first->take().count("DMDN"), 1);
+    QVERIFY(dispatch(EventTypes::PrimaryComputerMotionOnSecondary, &point));
+    QCOMPARE(server.m_active, static_cast<BaseClientProxy *>(f.firstClient));
+    if (delayed) {
+      QVERIFY(!mailbox->read());
+      QTest::qSleep(15);
+      server.handleSwitchWaitTimeout();
+      QCOMPARE(server.m_active, static_cast<BaseClientProxy *>(f.firstClient));
+      QVERIFY(dispatch(EventTypes::PrimaryComputerMotionOnSecondary, &point));
+    }
+    const auto offer = mailbox->read();
+    QVERIFY(offer && offer->edge().returning && offer->edge().side == WindowDragEdgeSide::Bottom);
+    QVERIFY(!f.first->take().contains("COUT"));
+    QVERIFY(dispatch(EventTypes::PrimaryComputerButtonUp, &button));
+    QCOMPARE(f.first->take().count("DMUP"), 1);
+    QVERIFY(!offer->live());
+    QCOMPARE(server.m_active, static_cast<BaseClientProxy *>(f.firstClient));
+    server.m_switchWaitDelay = 0;
+    QVERIFY(dispatch(EventTypes::PrimaryComputerMotionOnSecondary, &point));
+    QCOMPARE(server.m_active, static_cast<BaseClientProxy *>(&f.primary));
+  }
+}
+
 void ServerTests::windowDragDrop_realReleaseBeforeCursorTransfer()
 {
   using namespace deskflow::windowshare;

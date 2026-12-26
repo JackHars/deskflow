@@ -580,6 +580,18 @@ bool Server::isLockedToComputer() const
     return true;
   }
 
+#if defined(BUILD_WINDOWSHARE) && BUILD_WINDOWSHARE
+  // The primary can consume a remote press before its OS reports a held
+  // button. Keep the original recipient selected through the real up, even
+  // when a delayed ordinary edge switch fires during the Wayland move grab.
+  if (m_windowDragEdgeMailbox && m_windowDragPress && m_active != m_primaryClient) {
+    const auto press = m_inputRoutes.repeat({InputRoutes::Kind::Button, 1});
+    if (press && press->incarnation == m_windowDragPressIncarnation && press->recipients.size() == 1 &&
+        inputRecipient(press->recipients.front()) == m_active)
+      return true;
+  }
+#endif
+
   // locked if primary says we're locked
   if (m_primaryClient->isLockedToComputer()) {
     return true;

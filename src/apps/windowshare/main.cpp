@@ -450,10 +450,14 @@ public:
   {
     if (binding.direction == WindowDragDirection::Return) {
       if (!m_returnDrag || m_returnDrag->binding != binding || m_returnDrag->drop ||
-          command.kind != LocalWindowDrag::Kind::Drop || release.sequence != command.releaseSequence)
+          command.kind != LocalWindowDrag::Kind::Drop || release.sequence != command.releaseSequence ||
+          command.sequence != m_returnDrag->command.sequence ||
+          command.destinationX != m_returnDrag->command.destinationX ||
+          command.destinationY != m_returnDrag->command.destinationY)
         return false;
       m_returnDrag->command = command;
       m_returnDrag->drop = true;
+      windowDragDiagnostic("drag.return-drop", "requested", "Matched the release to the native move end");
       return true;
     }
     if (!m_hostDrag || m_hostDrag->binding != binding || m_hostDrag->release ||
@@ -475,8 +479,12 @@ public:
   {
     if (binding.direction == WindowDragDirection::Return) {
       if (m_returnDrag && m_returnDrag->binding == binding && !m_returnDrag->drop) {
+        // The frame timer consumes the latest position. Synchronous AppKit
+        // inspection on every raw delta can queue seconds of stale motion
+        // in front of the real release and the compositor's end-of-grab.
+        m_returnDrag->pendingMove |= command.destinationX != m_returnDrag->command.destinationX ||
+                                     command.destinationY != m_returnDrag->command.destinationY;
         m_returnDrag->command = command;
-        placeWindowReturn();
       }
       return;
     }
@@ -566,6 +574,11 @@ public:
           Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput
       );
       preview->setAttribute(Qt::WA_ShowWithoutActivating);
+#ifdef Q_OS_MACOS
+      // The source application remains active while the companion paints.
+      // A normal Cocoa tool panel hides itself when its app is in the background.
+      preview->setAttribute(Qt::WA_MacAlwaysShowToolWindow);
+#endif
       preview->setAttribute(Qt::WA_DeleteOnClose);
       preview->onSend = [](MessageType type, const QJsonObject &object, std::uint64_t, std::uint64_t) {
         return type == MessageType::Ready ||
@@ -622,28 +635,6 @@ public:
         callback(binding);
     }
   }
-  void placeWindowReturn()
-  {
-    if (!m_returnDrag || !m_returnDrag->preview || !m_native)
-      return;
-    const QPointer<Bridge> alive(this);
-    const auto drag = *m_returnDrag;
-    const auto frame = m_native->windowReturnFrame(
-        drag.owner, drag.native.geometry, {double(drag.command.destinationX), double(drag.command.destinationY)},
-        drag.anchor
-    );
-    if (!alive || !m_returnDrag || m_returnDrag->binding != drag.binding || m_returnDrag->command != drag.command)
-      return;
-    if (!frame || !drag.preview)
-      return failWindowReturn(drag.binding);
-    if (!sameReturnFrame(drag.frame, *frame)) {
-      m_returnDrag->beforePaint = drag.preview->framePaintSerial();
-      m_returnDrag->frame = *frame;
-      drag.preview->move(qRound(frame->x), qRound(frame->y));
-      if (alive && drag.preview && m_returnDrag && m_returnDrag->binding == drag.binding)
-        drag.preview->update();
-    }
-  }
   static bool sameReturnFrame(Rect a, Rect b)
   {
     return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
@@ -673,11 +664,31 @@ public:
     const auto latest = m_nativeMoves.find(drag.owner.session);
     if (latest == m_nativeMoves.end() || latest->second.native.sequence != nativeSequence)
       return;
-    if (!frame || !sameReturnFrame(*frame, drag.frame))
+    if (!frame || !drag.preview)
       return failWindowReturn(binding);
-    if (drag.preview->framePaintSerial() <= drag.beforePaint ||
-        !NativeHost::windowReturnPreviewCurrent(drag.preview->internalWinId(), drag.frame))
+    m_returnDrag->pendingMove = false;
+    if (!sameReturnFrame(*frame, drag.frame)) {
+      if (!drag.pendingMove || frame->width != drag.frame.width || frame->height != drag.frame.height)
+        return failWindowReturn(binding);
+      m_returnDrag->beforePaint = drag.preview->framePaintSerial();
+      m_returnDrag->frame = *frame;
+      drag.preview->move(qRound(frame->x), qRound(frame->y));
+      if (alive && drag.preview && m_returnDrag && m_returnDrag->binding == binding)
+        drag.preview->update();
+      return; // A drop still needs a new paint and the matching native frame.
+    }
+    const bool painted = drag.preview->framePaintSerial() > drag.beforePaint;
+    const bool placed = painted && NativeHost::windowReturnPreviewCurrent(drag.preview->internalWinId(), drag.frame);
+    if (!placed) {
+      if (!m_returnDrag->waitingReported && !drag.acknowledged && windowDragDiagnosticsEnabled()) {
+        m_returnDrag->waitingReported = true;
+        windowDragDiagnostic(
+            "drag.return-preview", "waiting", "Waiting for matching paint and native bounds",
+            {{"painted", painted}, {"visible", drag.preview->isVisible()}}
+        );
+      }
       return;
+    }
     if (drag.drop) {
       if (!nativeReleased)
         return;
@@ -697,6 +708,8 @@ public:
     }
     if (drag.acknowledged == drag.command.sequence)
       return;
+    if (!drag.acknowledged)
+      windowDragDiagnostic("drag.return-preview", "ready", "Mac preview is painted at the verified native frame");
     m_returnDrag->acknowledged = drag.command.sequence;
     const WindowDragPreviewReply ready{
         {WindowDragPreviewCommand::Kind::Move, binding.drag, drag.command.sequence, drag.native.geometry,
@@ -2596,7 +2609,7 @@ private:
     Rect frame;
     QPointer<Viewer> preview;
     std::uint64_t beforePaint = 0, acknowledged = 0;
-    bool drop = false, committing = false;
+    bool drop = false, committing = false, waitingReported = false, pendingMove = false;
   };
   std::optional<ReturnDrag> m_returnDrag;
   std::map<std::uint64_t, QPointF> m_dragAnchors;

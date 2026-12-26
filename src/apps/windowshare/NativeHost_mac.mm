@@ -772,6 +772,21 @@ std::optional<Rect> recoverFrame(Rect original)
   // and post-crash journal recovery; never choose the private holding output.
   return recoveryRect(original, physicalDisplays());
 }
+// AppKit constrains even a borderless NSPanel below the menu bar. A pointer
+// entering at the physical top edge is valid there, but its preview has to
+// fit the visible work area before the WindowServer witness can match.
+std::optional<Rect> returnWorkArea(Rect display, Rect cocoa, Rect visible)
+{
+  if (!display.valid() || !cocoa.valid() || !visible.valid() || display.width != cocoa.width ||
+      display.height != cocoa.height)
+    return {};
+  const double left = visible.x - cocoa.x;
+  const double top = cocoa.y + cocoa.height - visible.y - visible.height;
+  if (left < 0 || top < 0 || left + visible.width > display.width || top + visible.height > display.height)
+    return {};
+  return Rect{display.x + left, display.y + top, visible.width, visible.height};
+}
+
 bool requestBounds(
     AXUIElementRef element, Rect desired, const std::function<bool()> &admitted = {},
     const QString &diagnosticStep = "source.place"
@@ -6079,14 +6094,24 @@ NativeHost::windowReturnFrame(Owner owner, std::uint64_t geometry, Point pointer
   if (!entry || entry->capture != capture || entry->session.geometry != geometry ||
       entry->session.phase != Phase::Remote)
     return {};
-  const auto displays = physicalDisplays();
-  if (std::none_of(displays.begin(), displays.end(), [&](const Rect &r) { return r.contains(pointer); }))
+  const auto output = std::find_if(outputs->begin(), outputs->end(), [&](const PhysicalOutputSignature &screen) {
+    return screen.bounds.contains(pointer);
+  });
+  if (output == outputs->end())
     return {};
-  return recoveryRect(
-      {std::round(pointer.x - anchor.x * source.width), std::round(pointer.y - anchor.y * source.height), source.width,
-       source.height},
-      displays
-  );
+  for (NSScreen *screen in NSScreen.screens) {
+    if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] != output->displayId)
+      continue;
+    const auto workArea = returnWorkArea(output->bounds, rect(screen.frame), rect(screen.visibleFrame));
+    if (!workArea)
+      return {};
+    return fitInside(
+        {std::round(pointer.x - anchor.x * source.width), std::round(pointer.y - anchor.y * source.height),
+         source.width, source.height},
+        *workArea
+    );
+  }
+  return {};
 }
 bool NativeHost::windowReturnPreviewCurrent(std::uintptr_t contentView, Rect frame)
 {
@@ -6100,7 +6125,7 @@ bool NativeHost::windowReturnPreviewCurrent(std::uintptr_t contentView, Rect fra
     if (!window.isVisible || window.isMiniaturized || !window.ignoresMouseEvents || window.windowNumber <= 0)
       return false;
     const auto native = identity(static_cast<CGWindowID>(window.windowNumber));
-    return native && native->pid == getpid() && sameGeometry(native->frame, frame);
+    return native && native->pid == getpid() && native->onScreen && sameGeometry(native->frame, frame);
   }
   return false;
 }

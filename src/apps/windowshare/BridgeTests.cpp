@@ -41,7 +41,7 @@ std::function<void()> nativeCandidateObserver;
 std::function<void()> nativeConstructObserver, nativeReleaseObserver, nativeRestoreObserver;
 bool nativeResumeSucceeds = true;
 bool nativeReturnAvailable = false, nativeReturnWitness = false, nativeReturnSucceeds = true;
-unsigned nativeReturnCommits = 0;
+unsigned nativeReturnCommits = 0, nativeReturnInspections = 0;
 std::optional<Rect> nativeReturnDestination;
 struct ClipboardFixtureData
 {
@@ -137,6 +137,7 @@ bool NativeHost::releaseWindowDrag(const WindowDragBinding &, const WindowDragRe
 }
 std::optional<Rect> NativeHost::windowReturnFrame(Owner owner, std::uint64_t geometry, Point point, Point anchor) const
 {
+  ++nativeReturnInspections;
   if (!nativeReturnAvailable || owner != Owner{91, 2} || geometry != 1)
     return {};
   return Rect{std::round(point.x - anchor.x * 640), std::round(point.y - anchor.y * 480), 640, 480};
@@ -1931,6 +1932,9 @@ void windowReturnLifecycle(const Identity &hostIdentity, const Identity &viewerI
             preview->windowFlags().testFlag(Qt::WindowTransparentForInput),
         "Return preview could steal input"
     );
+#ifdef Q_OS_MACOS
+    check(preview->testAttribute(Qt::WA_MacAlwaysShowToolWindow), "Inactive Mac companion could hide the preview");
+#endif
     check(
         !preview->onSend(MessageType::Input, {{"kind", "button"}, {"down", true}}, 91, 2),
         "Return preview gained an input sender"
@@ -1950,14 +1954,21 @@ void windowReturnLifecycle(const Identity &hostIdentity, const Identity &viewerI
     nativeReturnWitness = true;
     check(waitUntil([&] { return ready == 1; }), "Native witnessed return preview was not acknowledged");
     command.kind = LocalWindowDrag::Kind::Motion;
-    ++command.sequence;
-    command.destinationX += 20;
-    host.moveWindowDrag(binding, command);
+    const auto inspections = nativeReturnInspections;
+    for (int i = 0; i != 20; ++i) {
+      ++command.sequence;
+      ++command.destinationX;
+      host.moveWindowDrag(binding, command);
+    }
+    check(inspections == nativeReturnInspections, "Raw motion backlog could stall the native return");
     check(waitUntil([&] { return ready == 2; }), "Moved return preview was not repainted and acknowledged");
     command.kind = LocalWindowDrag::Kind::Drop;
-    command.releaseSequence = 220;
+    command.releaseSequence = 240;
     command.releaseTime = 2000;
-    check(host.dropWindowDrag(binding, command, {3, 220, 2000, 812, 516}), "Exact return drop was refused");
+    auto stale = command;
+    --stale.destinationX;
+    check(!host.dropWindowDrag(binding, stale, {3, 240, 2000, 812, 516}), "Stale return destination admitted");
+    check(host.dropWindowDrag(binding, command, {3, 240, 2000, 812, 516}), "Exact return drop was refused");
     BridgeTestAccess::returnTick(host, binding);
     check(!nativeReturnCommits, "Core release alone restored a native source");
     if (fault == 2) {

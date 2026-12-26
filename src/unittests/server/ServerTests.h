@@ -65,6 +65,7 @@ private Q_SLOTS:
   void selectedPeer_configBroadcastAndScreensaverFence();
   void selectedPeer_shutdownAndOverflowAreTerminal();
   void windowDragEdge_configuredMappingsKeepLocalOwner();
+  void windowDragEdge_remoteGrabOutlivesLocalButtonState();
   void windowDragEdge_revokesOnReleaseAndTopology();
   void windowDragEdge_honorsDelaysCornersAndOriginalIdentity();
   void windowDragDrop_realReleaseBeforeCursorTransfer();
