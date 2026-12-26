@@ -5,9 +5,11 @@
 #include "NativeTitlebarGeometry.h"
 #include "NativeTitlebarObservation.h"
 #include "NativeWindowIdentity_mac.h"
+#include "WindowDragDiagnostics.h"
 
 #include <ApplicationServices/ApplicationServices.h>
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <libproc.h>
@@ -39,12 +41,17 @@ public:
     CFTypeRef fields[Count];
     std::copy_n(keys, Count, fields);
     const Owned<CFArrayRef> names(CFArrayCreate(nullptr, fields, Count, &kCFTypeArrayCallBacks));
-    if (names.value &&
-        AXUIElementCopyMultipleAttributeValues(
-            element, names.value, kAXCopyMultipleAttributeOptionStopOnError, &m_values.value
-        ) == kAXErrorSuccess &&
-        m_values.value && CFArrayGetCount(m_values.value) == static_cast<CFIndex>(Count))
+    if (!names.value)
+      return;
+    m_error = AXUIElementCopyMultipleAttributeValues(
+        element, names.value, kAXCopyMultipleAttributeOptionStopOnError, &m_values.value
+    );
+    if (m_error == kAXErrorSuccess && m_values.value && CFArrayGetCount(m_values.value) == static_cast<CFIndex>(Count))
       m_count = CFArrayGetCount(m_values.value);
+  }
+  bool busy() const
+  {
+    return m_error == kAXErrorCannotComplete;
   }
   CFTypeRef get(CFIndex index) const
   {
@@ -72,6 +79,7 @@ public:
 private:
   Owned<CFArrayRef> m_values;
   CFIndex m_count = 0;
+  AXError m_error = kAXErrorFailure;
 };
 std::uint64_t birth(pid_t process)
 {
@@ -122,6 +130,7 @@ struct NativeTitlebarObservation::Impl
 {
   Owned<AXUIElementRef> window;
   Snapshot initial{};
+  QString retiredReason;
   bool live = true;
 };
 NativeTitlebarObservation::NativeTitlebarObservation() : m_impl(std::make_unique<Impl>())
@@ -211,35 +220,76 @@ std::unique_ptr<NativeTitlebarObservation> NativeTitlebarObservation::begin(
 std::optional<NativeTitlebarObservation::Snapshot> NativeTitlebarObservation::read(QString *diagnostic)
 {
   auto &impl = *m_impl;
-  const auto fail = [&](const QString &reason) -> std::optional<Snapshot> {
-    impl.live = false;
+  if (!impl.live) {
     if (diagnostic)
-      *diagnostic = reason;
+      *diagnostic = impl.retiredReason;
     return {};
-  };
-  if (!impl.live)
-    return fail(QStringLiteral("Native titlebar observation already retired"));
+  }
   const auto &saved = impl.initial;
-  const auto current = nativeWindow(saved.window);
-  const Attributes live(impl.window.value, {kAXPositionAttribute, kAXSizeAttribute, kAXMinimizedAttribute});
-  const auto actual = live.frame();
-  CGWindowID id = 0;
-  if (!AXIsProcessTrusted())
-    return fail(QStringLiteral("Accessibility permission lost"));
-  if (!current)
-    return fail(QStringLiteral("Exact visible WindowServer window unavailable"));
-  if (!actual)
-    return fail(QStringLiteral("Retained AX window frame unavailable"));
-  if (current->process != saved.process || birth(current->process) != saved.processBirth)
-    return fail(QStringLiteral("Native process identity changed"));
-  if (axWindowId(impl.window.value, id) != kAXErrorSuccess || id != saved.window)
-    return fail(QStringLiteral("Retained AX native window identity changed"));
-  if (!sameNativeTitlebarExtent(saved.initial, *actual, current->bounds))
-    return fail(QStringLiteral("Native window size changed"));
-  if (!live.equals(2, kCFBooleanFalse))
-    return fail(QStringLiteral("Retained AX window minimized or unavailable"));
   auto result = saved;
-  result.current = current->bounds;
+  QString reason;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+  unsigned attempts = 0;
+  const auto reject = [&](const char *message) {
+    reason = QString::fromLatin1(message);
+    return NativeReadback::Rejected;
+  };
+  const bool ok = verifyNativeReadback(
+      [&] {
+        if (!impl.live || !AXIsProcessTrusted())
+          reason = QStringLiteral("Accessibility permission or titlebar observation lost");
+        else if (birth(saved.process) != saved.processBirth)
+          reason = QStringLiteral("Native process identity changed");
+        else if (std::chrono::steady_clock::now() >= until)
+          reason = QStringLiteral("Native titlebar observation expired");
+        else
+          return true;
+        return false;
+      },
+      [&] {
+        ++attempts;
+        // WindowServer may advance during a busy AX request. Never combine
+        // an old snapshot with fresh attributes or reacquire a different AX
+        // object. Even the second attempt must verify the complete identity.
+        const auto current = nativeWindow(saved.window);
+        if (!current)
+          return reject("Exact visible WindowServer window unavailable");
+        if (current->process != saved.process)
+          return reject("Native process identity changed");
+        if (!sameNativeTitlebarExtent(saved.initial, saved.initial, current->bounds))
+          return reject("Native window size changed");
+        const Attributes live(impl.window.value, {kAXPositionAttribute, kAXSizeAttribute, kAXMinimizedAttribute});
+        if (live.busy())
+          return NativeReadback::Busy;
+        const auto actual = live.frame();
+        if (!actual)
+          return reject("Retained AX window frame unavailable");
+        if (!sameNativeTitlebarExtent(saved.initial, *actual, current->bounds))
+          return reject("Native window size changed");
+        if (!live.equals(2, kCFBooleanFalse))
+          return reject("Retained AX window minimized or unavailable");
+        CGWindowID id = 0;
+        const auto status = axWindowId(impl.window.value, id);
+        if (status == kAXErrorCannotComplete)
+          return NativeReadback::Busy;
+        if (status != kAXErrorSuccess || id != saved.window)
+          return reject("Retained AX native window identity changed");
+        result.current = current->bounds;
+        return NativeReadback::Match;
+      }
+  );
+  if (!ok) {
+    if (impl.live) {
+      impl.live = false;
+      impl.retiredReason = reason.isEmpty() ? QStringLiteral("Retained AX window stayed busy") : reason;
+      windowDragDiagnostic("drag.titlebar-read", "retired", impl.retiredReason, {{"attempts", int(attempts)}});
+    }
+    if (diagnostic)
+      *diagnostic = impl.retiredReason;
+    return {};
+  }
+  if (attempts == 2)
+    windowDragDiagnostic("drag.titlebar-read", "recovered", "A busy titlebar answered the fresh observation");
   result.moved = std::hypot(result.current.x - saved.initial.x, result.current.y - saved.initial.y) >= 3;
   if (diagnostic)
     diagnostic->clear();

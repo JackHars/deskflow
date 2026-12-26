@@ -882,7 +882,7 @@ bool placeReturnedWindow(
   if (!owned() || !requestBounds(window, desired, admitted, "source.restore-place"))
     return false;
   const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
-  const bool ok = verifyWindowReturn(
+  const bool ok = verifyNativeReadback(
       [&] {
         return std::chrono::steady_clock::now() < until && admitted() && launchTime(expected.pid) == expected.launch &&
                std::chrono::steady_clock::now() < until;
@@ -913,18 +913,18 @@ bool placeReturnedWindow(
              {"compositorFrameMatches", live && sameGeometry(live->frame, desired)}}
         );
         if (!owner || (idError == kAXErrorSuccess && id != expected.id))
-          return ReturnReadback::Rejected;
+          return NativeReadback::Rejected;
         for (const auto error : {frameError, minimizedError, idError})
           if (error != kAXErrorSuccess && error != kAXErrorCannotComplete)
-            return ReturnReadback::Rejected;
+            return NativeReadback::Rejected;
         if ((minimized && !unminimized) || (actual && !positioned))
-          return ReturnReadback::Rejected;
+          return NativeReadback::Rejected;
         if (frameError == kAXErrorCannotComplete || minimizedError == kAXErrorCannotComplete ||
             idError == kAXErrorCannotComplete) {
           windowDragDiagnostic("drag.return-readback", "busy", "The native app has not answered a position check");
-          return ReturnReadback::Busy;
+          return NativeReadback::Busy;
         }
-        return positioned && unminimized ? ReturnReadback::Match : ReturnReadback::Rejected;
+        return positioned && unminimized ? NativeReadback::Match : NativeReadback::Rejected;
       }
   );
   lifecycleDiagnostic(

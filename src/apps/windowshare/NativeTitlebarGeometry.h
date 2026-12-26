@@ -34,16 +34,17 @@ inline bool retryTitlebarPosition(Rect source, Rect accessibility, Rect windowSe
          (std::abs(accessibility.x - windowServer.x) >= 3 || std::abs(accessibility.y - windowServer.y) >= 3);
 }
 
-// A move can finish in WindowServer before a busy application answers
-// Accessibility. A transient timeout permits one *read*, never another
-// mutation. Revocation, an actual mismatch and a second timeout are final.
-enum class ReturnReadback
+// A busy application may temporarily fail to answer Accessibility during
+// a native drag or after a move. Only that explicit error permits one fresh
+// read of the same object. Never retry a mutation or an actual mismatch.
+// Check the caller's deadline and authority on both sides of every read.
+enum class NativeReadback
 {
   Match,
   Busy,
   Rejected
 };
-template <class Current, class Read> bool verifyWindowReturn(Current current, Read read)
+template <class Current, class Read> bool verifyNativeReadback(Current current, Read read)
 {
   if (!current())
     return false;
@@ -51,8 +52,8 @@ template <class Current, class Read> bool verifyWindowReturn(Current current, Re
     const auto result = read();
     if (!current())
       return false;
-    if (result != ReturnReadback::Busy)
-      return result == ReturnReadback::Match;
+    if (result != NativeReadback::Busy)
+      return result == NativeReadback::Match;
   }
   return false;
 }

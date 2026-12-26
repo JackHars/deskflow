@@ -33,8 +33,9 @@ public:
     Rect initial, current;
     bool moved;
   };
-  // Rechecks the retained AX object, native ID, process birth and size. Any
-  // failure retires this observation permanently, even if an ID is later reused.
+  // Recheck the retained AX object, native ID, process birth and size. An
+  // explicit busy AX response allows one fresh read within this call. Any
+  // failed observation permanently retires the object, even if an ID is reused.
   std::optional<Snapshot> read(QString *diagnostic = nullptr);
   bool matchesNativeWindow(AXUIElementRef window) const noexcept;
   // Retain the originally hit AX object, without a second scan of an

@@ -1131,17 +1131,35 @@ int main(int argc, char **argv)
         "Non-finite press cannot query a native titlebar"
     );
     {
-      using Read = native::ReturnReadback;
+      using Read = native::NativeReadback;
+      unsigned titleReads = 0;
+      check(
+          !native::verifyNativeReadback(
+              [] { return true; }, [&] { return ++titleReads == 1 ? Read::Busy : Read::Rejected; }
+          ) && titleReads == 2,
+          "A titlebar mismatch on a fresh read was accepted"
+      );
+      titleReads = 0;
+      check(
+          !native::verifyNativeReadback(
+              [] { return false; },
+              [&] {
+                ++titleReads;
+                return Read::Match;
+              }
+          ) && !titleReads,
+          "An expired titlebar observation performed another native read"
+      );
       unsigned observations = 0;
       auto current = [] { return true; };
       check(
-          native::verifyWindowReturn(current, [&] { return ++observations == 1 ? Read::Busy : Read::Match; }) &&
+          native::verifyNativeReadback(current, [&] { return ++observations == 1 ? Read::Busy : Read::Match; }) &&
               observations == 2,
           "A transient AX timeout lost the verified return"
       );
       observations = 0;
       check(
-          !native::verifyWindowReturn(
+          !native::verifyNativeReadback(
               current,
               [&] {
                 ++observations;
@@ -1152,7 +1170,7 @@ int main(int argc, char **argv)
       );
       observations = 0;
       check(
-          !native::verifyWindowReturn(current, [&] { return ++observations == 1 ? Read::Rejected : Read::Match; }) &&
+          !native::verifyNativeReadback(current, [&] { return ++observations == 1 ? Read::Rejected : Read::Match; }) &&
               observations == 1,
           "A mismatched native window received a second chance"
       );
@@ -1160,7 +1178,7 @@ int main(int argc, char **argv)
         bool valid = true;
         observations = 0;
         check(
-            !native::verifyWindowReturn(
+            !native::verifyNativeReadback(
                 [&] { return valid; },
                 [&] {
                   valid = false;
