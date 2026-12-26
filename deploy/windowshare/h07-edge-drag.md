@@ -3,12 +3,13 @@
 
 # H07: ordinary titlebar dragging in both directions
 
-**Automated outbound transfer and cancellation passed on the actual desktops.**
-Five supervised AppKit drops reached the two Ubuntu monitors. Another
-gesture crossed back while held and cancelled before the original release.
-The driver generated the input. See the [evidence and limits](../../TESTING.md)
-for the separate physical result. Obtain fresh permission immediately before
-an attended test. Interactive drag-back and repeated round trips remain open.
+**A supervised driver took a live AppKit window to Ubuntu and back.**
+The driver grabbed the title bar again on Ubuntu and returned the same
+Mac window. Earlier runs covered outbound drops on both Ubuntu monitors
+and cancellation by reversing direction while held. See the
+[evidence and limits](../../TESTING.md) for the tested builds, screen
+layout and timing. Obtain fresh permission before the remaining human
+tests, including repeated round trips.
 
 ## Freeze and configure
 
@@ -40,8 +41,10 @@ does not pass H07.
   the real GNOME provider, with its actual private Wayland/viewport descriptors.
 - Add reciprocal links to the private Deskflow server configuration, using the
   real test screen names. For the user's current arrangement, place Ubuntu
-  **above** Mac: Mac's top edge reaches Ubuntu's bottom edge. Reciprocal cursor
-  routing does not require testing the deferred window drag-back gesture.
+  **above** Mac. The Mac's top edge reaches Ubuntu's bottom edge. For a
+  split preview, enable `DESKFLOW_WINDOWSHARE_LOCAL_DRAG_PATCH=1` on the
+  Mac only with authorization for the [local background read](../../docs/seamless-windows.md#continuous-preview-at-the-shared-edge).
+  Record ordinary fallback and split preview results separately.
   Preserve the explicit Control+Option+Shift+Left emergency return
   hotkey and the separate local Stop control. Start with default edge delays
   and no corner locks, then test configured policy separately.

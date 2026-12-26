@@ -4,6 +4,80 @@ SPDX-License-Identifier: MIT
 -->
 # Seamless Windows: cloud results and local verification
 
+## Live Mac window drag over Wi-Fi — 2026-12-26 UTC
+
+The supervised test used an Intel Mac running macOS 26.1 and a GNOME
+Wayland Ubuntu desktop above it. The 560 × 334 point clock was a live
+disposable AppKit app. The driver posted pointer motion on the Mac,
+grabbed a blank area of the same title bar on Ubuntu through Deskflow,
+then dragged down across the boundary. No physical cable was connected.
+
+### Observations
+
+The first recording showed the whole window twice for 77 samples. It
+took about 988 ms from the Mac edge event to any clock pixels in the
+Ubuntu capture. The intermediate split preview removed the full duplicate,
+but pauses near the edge reached about 450 ms up and 217 ms back.
+
+| Wi-Fi path | First Ubuntu pixels | Longest pause up | Longest pause back | Release to Ubuntu | Release to Mac |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Direct, curved, `37caa93d2` | 88 ms | 100 ms | 50 ms | 288 ms | 199 ms |
+| Installed launcher, straight | 240 ms | 117 ms | 67 ms | 367 ms | 268 ms |
+| Installed launcher, curved | 100 ms | 100 ms | 50 ms | 288 ms | 132 ms |
+
+The last two rows used the same process and window, without restarting
+sharing. They ran through the installed network controller and the
+approved local test app. The clock remained visible without two full
+copies, and the pointer stayed visible over the initial drop. A narrow
+tail can remain for a frame, and the two sides still differ briefly in
+how far they have moved. In these runs the 95th percentile of the
+absolute difference between the summed visible heights and the full
+window height was 24 recorded pixels out of 449. Both native releases
+per trip were followed by the intended screen switches. The driver
+checked the original app and window, focus, the presence of the native
+Mac controls on Ubuntu, recovery journal, temporary display removal
+and the regular connection after cleanup.
+
+These are individual trials, with different machine load and timing.
+Each capture covers the shared area of the real desktop. The comparison
+uses a clock-offset estimate, samples at 60 Hz, and keeps the latest
+available frame without motion interpolation or speed changes. Unrelated
+desktop content is blurred in the review copies. The edge comparison
+tracks the visible top and bottom of the clock, counting movement over
+three recorded pixels, from 400 ms before to 533 ms after each edge
+event. A pause is the largest time between those changes. Release time
+runs from the Mac button-up event to the ordinary Deskflow screen switch.
+These measures are approximate. They do not measure panel refresh or
+input-to-photon latency.
+
+### Checks
+
+* Three consecutive passes of the Ubuntu viewer, drag preview and
+  bridge tests, then all 27 non-physical tests selected in the Ubuntu
+  build. The latter excluded physical input/report, X11 viewport and
+  media load. The deployed viewer matched the tested executable.
+* On the Mac, native placement, drag preview, viewer, bridge, holding and
+  recovery tests passed. The bridge also passed with Secure Transport.
+  The Core checks included 66 Server tests, 39 original-input coordinator
+  tests and seven checks covering local input, drag coordination, code
+  admission, preflight, bootstrap, the companion and peer trust.
+* A test fixture initially answered twice before the final strip had
+  finished moving. The corrected test waits for a real fresh paint and
+  asserts that the surface alone cannot authorize handoff.
+* A real launch under load cancelled before export when an earlier
+  title-bar observation had retired. The original reason was unavailable.
+  The Mac fix in `c3b6af958` preserves that reason and allows a single fresh
+  read only on an explicit Accessibility busy result. It never repeats
+  the original press, release or a native write. The busy and refusal
+  paths have deterministic unit coverage. Neither successful repeat
+  needed the busy retry, so the precise cause of the earlier cancellation
+  remains unconfirmed.
+
+For manual checks use the [drag guide](docs/seamless-windows.md) and
+[acceptance procedure](deploy/windowshare/h07-edge-drag.md). Obtain
+fresh approval before any human test. Human feel, a wired connection and
+larger high-resolution moving content still require separate validation.
+
 ## Wired sharing before connecting hardware — 2026-12-26 UTC
 
 Runtime `8c6e9efa34fbbaa036b88d048b126ca085eeffd3` was built on an Intel

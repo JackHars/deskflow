@@ -4,6 +4,30 @@ SPDX-License-Identifier: MIT
 -->
 # Deskflow Seamless Windows: cloud implementation handoff
 
+## Live Mac window drag over Wi-Fi — 2026-12-26 UTC
+
+Use [the drag guide](docs/seamless-windows.md#drag-a-mac-window-up-to-ubuntu)
+and [the real-desktop results](TESTING.md)
+before arranging a hands-on test. The installed experimental pair includes
+the split preview from `37caa93d2` and the Mac title-bar fix from
+`c3b6af958`. The regular Deskflow installation remains separate.
+
+* Automated gestures used a disposable window on the approved pair.
+  Obtain fresh approval for hands-on testing. Local signing applies only
+  to the Mac test app. Keep signed apps and desktop recordings off Git.
+* The approved local background option is enabled for these two test
+  shortcuts. Other installations must explicitly opt in. A cropped
+  patch stays in memory on the Mac during the drag. Do not send it,
+  add it to diagnostics, or record it as a separate file.
+* The test uses Ubuntu above the Mac. Verify one continuous upward pull
+  with a brief pause after release, then grab the same title bar in
+  Ubuntu with the Mac mouse and pull down. Check the pointer on each desktop,
+  the empty recovery journal, and the ordinary connection after exit.
+  Compare motion near the boundary separately from input handoff.
+* The direct cable and 2× capture checks below are still open. Treat
+  display-scale changes, larger active windows and other window styles
+  as separate cases.
+
 ## Next physical test for wired sharing — 2026-12-26 UTC
 
 Runtime `8c6e9efa3` includes wired routing, HiDPI capture, native Wayland
@@ -35,7 +59,7 @@ network controller on both computers.
 
 ## Mac window controls on Ubuntu — 2026-12-26 UTC
 
-Both installed experimental packages use `f4111612a`. Start
+Both experimental packages used `f4111612a` for these checks. Start
 with [window controls](docs/seamless-windows.md#window-controls-on-ubuntu)
 and the latest [verification](TESTING.md). A standard window has a single
 Mac title bar. Ubuntu owns move, resize, minimize and maximize. Red asks

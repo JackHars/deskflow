@@ -8,9 +8,121 @@ P5's ordinary-titlebar paths are connected in both directions through real-relea
 drop and ordinary Core cursor transfer. The original native press and its real up
 retain their owner throughout. A painted remote preview is an internal part of
 that same drag; no separate selection or thumbnail interaction is required.
-Physical acceptance remains open. Prioritize ordinary dragging through the Mac's
-top edge onto Ubuntu above it; interactive drag-back is last. Ask immediately
-before a physical fixture or changing the user's running input session.
+Attended acceptance remains open. Obtain permission before a human test,
+reading background pixels or changing the user’s active input session.
+
+## Split preview on the vertical link
+
+The peers negotiate `window-drag-split-v1` in addition to motion and
+native-move observation. The Mac also requires the explicit local opt-in
+described in [the user guide](../../docs/seamless-windows.md#continuous-preview-at-the-shared-edge).
+A supported top-edge export binds the two configured screen rectangles,
+the session and geometry, and the original title-bar grip.
+
+* On upward motion close to the edge, prepare the selected window’s
+  ScreenCaptureKit stream. Stage at most one independently decodable
+  frame locally. No video leaves the Mac until the original press, native
+  window, edge and authenticated session have joined. A fresh Screen
+  Recording check can run alongside the live title-bar and display
+  reads inside this same preparation. Never reuse its result. Discard
+  a late result or a superseded request. Invalidate the
+  previous capture generation and request a fresh keyframe on promotion.
+  On a cold start, a single image of that same admitted Mac window can
+  seed the preview. It cannot replace the live stream at release.
+* While capture starts, the Host can report the original title bar
+  position to Core using the retained Accessibility window. Keeping
+  the local pointer over that title bar avoids pushing it against the
+  menu bar while waiting for the viewer. A second, independent check
+  must agree with the first. Only an explicit Accessibility busy
+  response permits a second read of the same retained window within
+  one 150 ms observation. Recheck the process birth, native identifier,
+  size, visibility and permission. Discard partial reads and permanently
+  retire on a mismatch, timeout or second busy response. Preserve the
+  original refusal reason without including a title or input data.
+* Build the background patch locally from one or two disjoint crops.
+  The lower crop can start on approach, entirely within the current
+  window and shadow and the intended patch. Wait for the exact pinned
+  frame before filling in the top rows. A different window, position
+  or display invalidates the earlier crop. Exclude the source and
+  cursor. Exclude the preview’s process when reading the upper rows.
+  Without that exclusion, finish both reads before showing the overlay.
+  Weak references feed only a passive nonactivating Mac panel.
+  Its background has no path into the stream or encoder. A
+  separate layer displays the selected window. Tear down both layers
+  and balance cursor visibility when the presentation retires.
+* On an unobstructed screen with a fixed menu bar up to 64 points
+  high, the passive surface may draw over the menu strip. Follow the
+  verified grip while macOS clamps the real title bar. On the way
+  back project the visible slice using the same inset. Drop and restore
+  still require a normal physical work area.
+* Peers can separately negotiate `window-drag-surface-v1` to hide
+  the compositor’s initial zoom and fade. During an eligible approach,
+  send only a connection-scoped `WindowDrag` message containing
+  `{"kind":"prepare-surface"}`. The idle Wayland viewer may map a
+  transparent 2 × 2 surface with an empty input region. It has no session,
+  pixels, input authority or viewport association. Keep at most one for
+  650 ms, accept at most one hint every 1.5 seconds, and clear on loss
+  of the connection. Only the first split `Opened` can bind a surface.
+  Any other open, close, expiration or incompatible geometry falls back
+  to regular creation. There is no change to GNOME settings.
+* The GNOME viewer can map transparently before the first video image.
+  A registered surface with a Wayland frame callback may start its
+  first native placement while decoding. Its compositor callback and
+  later Qt paints schedule a single wakeup to re-read the latest surface.
+  The callback itself has no authority. A transparent map has paint
+  serial zero and cannot acknowledge anything. Verify a new actual image
+  paint on the very same surface before arming the drag.
+  An empty surface cannot advance the painted frame serial. Shift the
+  painted pixels within the compositor’s clamped frame using the latest
+  pointer and grip. Keep dimensions in compositor units and convert only
+  the visible fraction across displays. Always verify the exact native
+  placement and fresh paint before completing the drop. On a diagonal
+  drag, a pending sideways placement can still use the previously
+  confirmed vertical clamp while the grip stays inside the surface.
+  Only the window layer moves sideways on the Mac. The size and
+  location of the background image stay fixed. While the placement and
+  recovery checks finish, draw the cursor at the release coordinates
+  within the client, even during a work-area adjustment. Commit restores
+  normal interaction immediately. If the native cursor is still outside,
+  keep the stationary indicator until the first pointer event or 50 ms,
+  whichever comes first.
+* On release, check twice that the exact source remains visible and
+  unchanged, once on each side of the journal write. Skip redundant
+  unminimize and size writes. If the verified holding display is
+  smaller, still resize first. Keep the fresh authority checks around
+  each write and the final placement, frame and containment readbacks.
+* On the return path a passive Mac viewer can show just the portion
+  extending past the bottom of Ubuntu before the pointer itself crosses.
+  Reuse it only for the same remote press, session, connection, native
+  grab, surface and geometry. A short-lived offset lets the last title
+  strip follow an already dispatched pointer while Mutter pins the frame.
+  The native grab stays alive until release. A cancelled, expired or
+  superseded approach cannot take ownership. For up to 1280 × 720
+  encoded pixels, both directions use software decoding to avoid opening
+  a hardware decoder during the gesture. Larger frames retain the normal
+  hardware preference.
+* On a matching vertical return, use the existing preview for motion
+  while a worker inspects the actual Mac window. A previously observed
+  rectangle can guide the pixels only. Before acknowledging, match the
+  fresh inspection to this same return and verify the passive surface.
+  If the frame changed, require a new paint at the corrected position.
+* During acknowledged return motion, move the passive preview directly.
+  A bounded worker reads the same native owner, display and permissions
+  without blocking AppKit. Ignore superseded replies. On release require
+  fresh paint, the current native surface, the same grab and a new source
+  inspection. Verify the source app’s exact AX frame and identity after
+  moving. Retry a busy AX read once within 300 ms without repeating
+  native writes. Mismatches or lost authority prevent transfer.
+  WindowServer may still report the old location for a composition cycle.
+
+Private v11 capability `localInputWindowProgressCapability` (64)
+requires window dragging (16). Outbound `Progress` uses message 20,
+a separate sequence gate and no acknowledgements. For a return, capability
+32 is also required. Message 23 is 40 bytes from Core to Host. It carries
+the offer, capture epoch, press sequence and routed motion sequence as
+four 64-bit integers followed by signed 32-bit x and y. Both directions
+are for display only. Neither refreshes a hold, admits input, supplies
+a release, changes the pending placement sequence or commits a move.
 
 ## Outbound production path
 
@@ -29,7 +141,7 @@ private display alone cannot invalidate an otherwise unchanged edge.
    immutable explicit Core-pin → WindowShare-pin policy.
 2. Private protocol **v11** negotiates `localInputWindowDragCapability` (16),
    which requires pointer observation (8). Message **20** is **232 bytes**,
-   Core → Host: Begin, Motion, Hold, Cancel, Drop or Finish. Message **21** is
+   Core → Host for Begin, Motion, Hold, Cancel, Drop, Finish or Progress. Message **21** is
    **240 bytes**, Host → Core with TopGrip, Ready, Committed, Cancelled or
    Finished and the exact command binding. TopGrip alone uses byte 1 for a
    positive native grip offset from the top of the physical source. It is

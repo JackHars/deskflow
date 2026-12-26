@@ -1,9 +1,23 @@
 # Seamless Windows work state
 
+## Live Mac window drag over Wi-Fi — 2026-12-26 UTC
+
+The experimental Wi-Fi pair now uses `37caa93d2` plus the Mac-only
+title-bar read fix in `c3b6af958`. See [the drag guide](docs/seamless-windows.md)
+and [the verification record](TESTING.md). The split preview uses an
+explicit Mac-only background permission. The paired experimental
+launchers enable it for this installation. Regular Deskflow is restored.
+
+The supervised driver moved a live AppKit window up to GNOME and back
+twice in the same session. The first drag was straight and the second
+followed a shallow arc. Check quick releases, faster diagonal motion
+and return while the app is busy. Obtain fresh approval before human
+input testing. The wired and Retina checks still need hardware.
+
 ## Wired sharing and Retina capture — 2026-12-26 UTC
 
-The wired runtime is `8c6e9efa3`. The installed experimental pair remains
-on the Wi-Fi build `f4111612a`. No cable was attached. Local diagnostics
+The earlier wired checks used `8c6e9efa3`. At the time the experimental
+pair used Wi-Fi build `f4111612a`. No cable was attached. Local diagnostics
 detected the missing routes without stopping ordinary Deskflow or changing
 network settings. A matching Ubuntu package is staged. The Mac build needs
 local signing for the next physical test.

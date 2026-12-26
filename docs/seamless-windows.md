@@ -13,6 +13,49 @@ The application continues running on the Mac. Pulling back across the
 entry edge before release cancels a preview. A quick release before the
 first preview keeps the window local.
 
+### Drag the window back
+
+Use the Mac mouse through Deskflow to grab a blank spot in the shared
+window’s title bar on Ubuntu. Drag down through the bottom edge onto the
+Mac. Once the preview follows you, release once. The same application
+and document stay open. Alt+F4 in the Ubuntu viewer is the fallback for
+returning a shared window.
+
+Pause briefly after each drop. The pointer can appear at the release
+position while the apps finish checking placement. Wait for the handoff
+before moving or clicking again. New input can cancel a pending transfer.
+
+### Continuous preview at the shared edge
+
+With the split preview enabled, the part of the window that crosses the
+edge appears on the other desktop. This works with a standard Mac title
+bar, the paired GNOME Wayland viewer, and the Ubuntu-above-Mac layout.
+The Mac menu bar, display scaling and network delay still affect how the
+two parts line up. Each computer keeps its own desktop and pointer.
+
+This feature is opt-in. On macOS 14 or newer, launch the Mac Core with
+`DESKFLOW_WINDOWSHARE_LOCAL_DRAG_PATCH=1` after obtaining permission
+to read the area under the shared window. Use `0` to disable it.
+The Mac can briefly retain a cropped background patch under the
+selected window and its shadow. Overlapping rows can be prepared while
+the window rises. The remaining rows wait for the window to
+reach them. The read excludes the source window, the moving preview
+and the pointer. On displays without a camera cutout, the preview can
+travel through the menu bar while the real window stays below it.
+No menu bar background is captured.
+Only a passive local panel can display that background. It never goes
+through the video encoder, over the network or into a file. The drag
+releases it on cancellation, expiry or completion. The shared window has
+a separate capture path. A missing capability or unsupported window keeps
+the existing preview behavior.
+
+When both peers support it, a verified drag approaching the top edge can
+ask Ubuntu to prepare an invisible, input-transparent surface. This lets
+GNOME run its opening animation before the image arrives. This one
+message tells the peer that a drag is approaching. It contains no
+window information. An unused surface expires after 650 ms. The actual
+crossing still requires a fresh check of the window and the connection.
+
 ### Wired sharing and Retina capture
 
 Choose **USB-C / Ethernet** on both computers to carry input, window
@@ -67,7 +110,7 @@ controls belong to the app. A custom title bar that doesn't expose a
 usable set of Mac controls retains the desktop's normal decoration.
 
 See the [test record](../TESTING.md) for the exact machines, build and
-remaining physical checks. Interactive drag-back is deferred.
+remaining checks with a human controlling the mouse.
 
 ## Earlier implementation notes
 
