@@ -1,5 +1,29 @@
 # Seamless Windows work state
 
+## Mac controls on the Ubuntu viewer — 2026-12-26 UTC
+
+Both local packages use runtime `f4111612a`. The experimental viewer
+draws one title bar for supported Mac windows. AppKit supplies the button
+images and Accessibility supplies their positions and enabled states.
+If the viewer cannot verify the controls when it opens, Ubuntu supplies
+the title bar. See [controls](docs/seamless-windows.md#window-controls-on-ubuntu)
+for the difference between the Mac close request and returning the window
+open. The local launcher's instructions cover both actions.
+
+The real GNOME desktop received a light title bar and a dark unified
+toolbar. The Mac app accepted and declined red close requests in separate
+tests. Yellow hid the Ubuntu viewer and green resized the live window.
+These were supervised automated
+tests with a disposable clock. Keep ordinary Deskflow connected outside
+the sharing session. Human testing still needs fresh approval.
+
+If the Mac startup verification expires, allow the launcher to finish
+restoring the regular pair before retrying. The verification deadline
+is unchanged. The final pair passed two consecutive automated drops.
+For a cancelled preview, check the drag diagnostics for
+`drag.rollback`, `drag.release-check` and `drag.release-frame` before
+inferring that the viewer, the source or pointer routing failed.
+
 ## Mac top-edge drag on the real Ubuntu desktop — 2026-12-26 UTC
 
 Runtime `4adf6b78e` and test-only follow-up `5ee434ca5` continue

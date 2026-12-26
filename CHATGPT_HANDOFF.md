@@ -4,9 +4,31 @@ SPDX-License-Identifier: MIT
 -->
 # Deskflow Seamless Windows: cloud implementation handoff
 
+## Mac window controls on Ubuntu — 2026-12-26 UTC
+
+Both installed experimental packages use `f4111612a`. Start
+with [window controls](docs/seamless-windows.md#window-controls-on-ubuntu)
+and the latest [verification](TESTING.md). A standard window has a single
+Mac title bar. Ubuntu owns move, resize, minimize and maximize. Red asks
+the Mac app to close its own window. Use the desktop Close command to
+return a window open, or stop sharing on the Mac to return all of them.
+
+AppKit renders its buttons separately from the captured window. This
+replaces the earlier first-frame approach in `b90ea89da`. A sharing badge
+can already cover the controls when capture starts. Keep the Mac's own
+indicator intact and require the exact window's Accessibility metadata.
+Keep real desktop captures and development-signed packages local.
+
+Two final supervised drops exercised accepted close and maximize. Regular
+Deskflow was restored after each. Earlier runs sometimes hit a Mac startup
+timeout or native edge tiling. Keep the original verification deadline.
+The host prepares common artwork during display setup and rechecks briefly
+if the two native window positions disagree on release. See the test
+record for the exact observations and limitations.
+
 ## Mac top edge to Ubuntu above — 2026-12-26 UTC
 
-Start with runtime `4adf6b78e` and the Bridge regression in `5ee434ca5`.
+The initial drop used runtime `4adf6b78e` and the Bridge regression in `5ee434ca5`.
 The October Ubuntu support request was approved. The old disabled extension
 was backed up and replaced, and the provider is enabled and ready. The new
 experimental packages have separate paired profiles. Use the installed

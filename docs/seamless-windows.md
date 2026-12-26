@@ -9,9 +9,32 @@ window by the middle of its title bar and drag through the Mac's top edge.
 Keep holding until the live window appears on Ubuntu. Move it into place,
 release once and pause briefly while Deskflow switches the pointer.
 
-The application continues running on the Mac. Stop sharing to bring its
-window back. Pulling back across the entry edge before release cancels a
-preview. A quick release before the first preview keeps the window local.
+The application continues running on the Mac. Pulling back across the
+entry edge before release cancels a preview. A quick release before the
+first preview keeps the window local.
+
+### Window controls on Ubuntu
+
+For a standard Mac window with verified title bar controls, the viewer
+keeps the Mac title bar and rounded corners. The Mac renders AppKit's
+standard buttons at the positions reported by the shared window. The
+sharing indicator stays visible on the Mac. Ubuntu's desktop panel stays
+where it normally appears.
+
+| Action on Ubuntu | Result |
+| --- | --- |
+| Drag an empty title bar area | Move the viewer on Ubuntu |
+| Drag an edge | Resize the viewer |
+| Red | Ask the Mac app to close that window. The app can prompt to save or cancel. |
+| Yellow | Minimize the viewer on Ubuntu |
+| Green or double-click the title | Toggle maximized and normal size on Ubuntu |
+| Alt+F4 | Return this window to the Mac and leave it open |
+| Stop sharing | Return all remaining shared windows to the Mac |
+
+On a unified toolbar, use the window title to move it. Other toolbar
+controls belong to the app. A custom title bar that doesn't expose a
+usable set of Mac controls retains the desktop's normal decoration.
+
 See the [test record](../TESTING.md) for the exact machines, build and
 remaining physical checks. Interactive drag-back is deferred.
 
@@ -577,7 +600,10 @@ receiver tests verify this path, but do not establish compatibility across
 other macOS versions. The declarations also appear in
 [Apple's WebKit test SPI](https://github.com/WebKit/WebKit/blob/main/Tools/TestRunnerShared/spi/CoreGraphicsTestSPI.h).
 
-Closing a viewer returns its source window; it does not close the Mac application.
+The desktop's Close command returns the source window to the Mac. The red
+button in the Mac title bar separately requests an Accessibility press on
+that window's enabled close button. The host rechecks the source identity,
+geometry, focused window and input ownership before pressing it.
 The host also restores on disconnect, sleep, session deactivation and normal exit.
 The host listens for Control–Option–Shift–Escape to restore all exported windows.
 When launched by the core with `--windowshare-host-config`, the core observes that

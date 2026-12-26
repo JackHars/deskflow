@@ -4,6 +4,61 @@ SPDX-License-Identifier: MIT
 -->
 # Seamless Windows: cloud results and local verification
 
+## Single Mac title bar on Ubuntu — 2026-12-26 UTC
+
+Both local packages are from `f4111612a`. The pair ran macOS 26.1 and
+Ubuntu 26.04.1 LTS with GNOME Shell 50.1 on Wayland. The source was a
+disposable live AppKit clock. A supervised driver dragged its title bar
+through the Mac's top edge with automatic export off.
+GNOME recorded only the placed window and a narrow margin on the physical
+Ubuntu display. The light title bar measured 32 points and the dark unified
+toolbar measured 52. Both had three colored controls in the positions
+reported by Accessibility. Moving the Ubuntu pointer over them revealed the
+symbols. The clock continued to advance. Desktop captures and their hashes
+remain local.
+
+| Check on the actual desktop | Observation |
+| --- | --- |
+| Red, accepted | A single Ubuntu click produced one Mac delegate request. AppKit closed the window. The controls disappeared and the recovery journal cleared before disconnect. |
+| Red, declined | The Mac delegate declined a single close request and the clock continued to update. |
+| Yellow | The window disappeared from its Ubuntu position. Its Mac source remained open. |
+| Green | The Mac source resized from 560×334 to 2517×1048 as the viewer maximized. Stopping restored its original size. |
+| Return | The source returned to the Mac, the holding display disappeared, the journal was empty and regular Deskflow reconnected. |
+
+The three button tests first ran on `7861d14cb`. After `be23aadba` switched
+to detached AppKit buttons, the red-button veto and light and dark hover
+checks passed. After clipping to the taller toolbar's curve, a second
+capture on the same GNOME output showed no remaining black crescents.
+No user document was closed. Handling a real application's save dialog
+and the human drag remain unverified.
+
+The installed pair passed two consecutive top-edge drops. The first
+clock accepted the close request. The second maximized and returned to
+its original size. Each clock received the driver's single button press
+and release during the drag.
+The local title bar was retained 57 ms and 50 ms after reaching the edge.
+Ubuntu acknowledged the preview after 1,029 ms and 862 ms respectively.
+Both sessions stopped cleanly and restored regular Deskflow.
+
+Earlier runs exposed intermittent startup verification timeouts, a missing
+first frame before the driver released, inconsistent native frame readings
+after release and a Mac top-edge expansion to 1440×900. Each returned to
+the ordinary pair. The host now prepares standard button artwork before
+the drag. It can recheck a positional disagreement on the same released
+window within the existing drop deadline. The geometry tests cover the
+retry limit, convergence and rejection on resize. Neither final drop
+needed a retry. The two successes do not rule out future timeouts or
+competition from macOS window tiling.
+
+The four-corner regression reproduced the opaque video background on tall
+toolbars before `921618361`. The viewer passed on both small and large Qt
+offscreen displays at 100%, 125%, 133%, 150% and 200% scale. The tests use
+the painted video rectangle to locate the controls when the viewer shrinks.
+The 33-test Ubuntu suite and 11 selected Mac checks passed during development.
+After the artwork change, the Ubuntu suite and scale matrix passed again.
+The SDK 15.5 Mac build passed viewer, bridge, recovery and Cocoa startup.
+The SDK 26.1 helper build passed viewer, recovery and Cocoa startup.
+
 ## Mac top edge to the Ubuntu desktop — 2026-12-26 UTC
 
 **Five automated drops and one held cancellation passed on the paired
